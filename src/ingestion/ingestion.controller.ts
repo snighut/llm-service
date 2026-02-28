@@ -194,15 +194,8 @@ export class IngestionController {
       `Retry job created: ${newJob.id} for original job: ${jobId}`,
     );
 
-    // Update database with new job ID
-    await this.ingestionService.create({
-      content_hash: fileHash,
-      original_filename: fileName,
-      uploaded_by: userId,
-      job_id: newJob.id as string,
-      r2_object_key: objectKey,
-      status: 'processing',
-    });
+    // Update existing database record with new job ID
+    await this.ingestionService.updateForRetry(fileHash, String(newJob.id));
 
     return {
       status: 'queued',

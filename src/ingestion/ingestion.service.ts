@@ -58,6 +58,20 @@ export class IngestionService {
   }
 
   /**
+   * Update file upload for retry with new job ID
+   */
+  async updateForRetry(contentHash: string, newJobId: string): Promise<void> {
+    await this.fileUploadRepository.update(
+      { content_hash: contentHash },
+      {
+        job_id: newJobId,
+        status: 'processing',
+        error_message: undefined,
+      },
+    );
+  }
+
+  /**
    * Get all file uploads (for admin/debugging)
    */
   async findAll(limit = 100): Promise<FileUpload[]> {
