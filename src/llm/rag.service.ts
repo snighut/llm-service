@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { QdrantClient, Schemas } from '@qdrant/js-client-rest';
-import { Ollama, OllamaEmbeddings } from '@langchain/ollama';
+import { createEmbeddings, createTextModel } from './provider';
 import { StringOutputParser } from '@langchain/core/output_parsers';
 import {
   RunnableSequence,
@@ -13,8 +13,8 @@ type Document = Schemas['ScoredPoint'] & { payload: { page_content: string } };
 @Injectable()
 export class RagService {
   private readonly qdrantClient: QdrantClient;
-  private readonly ollama: Ollama;
-  private readonly embeddings: OllamaEmbeddings;
+  private readonly llm: ReturnType<typeof createTextModel>;
+  private readonly embeddings: ReturnType<typeof createEmbeddings>;
 
   constructor() {
     try {
@@ -22,14 +22,8 @@ export class RagService {
         url: process.env.QDRANT_URL,
         apiKey: process.env.QDRANT_API_KEY,
       });
-      this.ollama = new Ollama({
-        baseUrl: process.env.OLLAMA_HOST,
-        model: 'mistral-nemo:latest',
-      });
-      this.embeddings = new OllamaEmbeddings({
-        model: 'mxbai-embed-large',
-        baseUrl: process.env.OLLAMA_HOST,
-      });
+      this.llm = createTextModel();
+      this.embeddings = createEmbeddings();
     } catch (err) {
       console.error('Error initializing RagService:', err);
       throw err;
@@ -64,7 +58,7 @@ Question: {question}`;
         question: new RunnablePassthrough(),
       },
       prompt,
-      this.ollama,
+      this.llm,
       new StringOutputParser(),
     ]);
 
@@ -90,7 +84,7 @@ Question: {question}`;
         question: new RunnablePassthrough(),
       },
       prompt,
-      this.ollama,
+      this.llm,
       new StringOutputParser(),
     ]);
 

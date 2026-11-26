@@ -10,6 +10,7 @@ import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { DesignToolsService } from './tools/design-tools.service';
 import { GenerateDesignDto } from './dto/generate-design.dto';
 import { DesignResultDto } from './dto/design-result.dto';
+import { llmProvider } from '../llm/provider';
 
 /**
  * Agent Service - Orchestrates LLM with tool calling for design generation
@@ -24,7 +25,7 @@ export class AgentService {
 
   constructor(private readonly designToolsService: DesignToolsService) {
     // Determine which LLM provider to use
-    this.provider = process.env.LLM_PROVIDER || 'ollama';
+    this.provider = llmProvider();
 
     // Initialize LLM based on provider
     if (this.provider === 'openai') {

@@ -2,7 +2,7 @@ import { Processor, WorkerHost, OnWorkerEvent } from '@nestjs/bullmq';
 import { Job } from 'bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { QdrantClient } from '@qdrant/js-client-rest';
-import { OllamaEmbeddings } from '@langchain/ollama';
+import { createEmbeddings } from '../llm/provider';
 import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
 import { PDFLoader } from '@langchain/community/document_loaders/fs/pdf';
 import { StorageService } from '../storage/storage.service';
@@ -31,7 +31,7 @@ interface DocChunk {
 export class IngestionProcessor extends WorkerHost {
   private readonly logger = new Logger(IngestionProcessor.name);
   private readonly qdrantClient: QdrantClient;
-  private readonly embeddings: OllamaEmbeddings;
+  private readonly embeddings: ReturnType<typeof createEmbeddings>;
 
   constructor(
     private readonly storageService: StorageService,
@@ -42,10 +42,7 @@ export class IngestionProcessor extends WorkerHost {
       url: process.env.QDRANT_URL || 'http://localhost:6333',
       apiKey: process.env.QDRANT_API_KEY,
     });
-    this.embeddings = new OllamaEmbeddings({
-      model: 'mxbai-embed-large',
-      baseUrl: process.env.OLLAMA_HOST || 'http://localhost:11434',
-    });
+    this.embeddings = createEmbeddings();
 
     this.logger.log('Ingestion processor initialized');
   }
