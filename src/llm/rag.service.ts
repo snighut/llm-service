@@ -20,6 +20,7 @@ export class RagService {
     try {
       this.qdrantClient = new QdrantClient({
         url: process.env.QDRANT_URL,
+        apiKey: process.env.QDRANT_API_KEY,
       });
       this.ollama = new Ollama({
         baseUrl: process.env.OLLAMA_HOST,

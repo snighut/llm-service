@@ -40,6 +40,7 @@ export class IngestionProcessor extends WorkerHost {
     super();
     this.qdrantClient = new QdrantClient({
       url: process.env.QDRANT_URL || 'http://localhost:6333',
+      apiKey: process.env.QDRANT_API_KEY,
     });
     this.embeddings = new OllamaEmbeddings({
       model: 'mxbai-embed-large',
