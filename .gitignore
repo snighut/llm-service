@@ -26,3 +26,6 @@ out/
 # Logs
 *.log
 npm-debug.log*
+
+# Added by ggshield
+.cache_ggshield
