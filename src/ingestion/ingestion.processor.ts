@@ -3,6 +3,7 @@ import { Job } from 'bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { OllamaEmbeddings } from '@langchain/ollama';
+import { OpenAIEmbeddings } from '@langchain/openai';
 import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
 import { PDFLoader } from '@langchain/community/document_loaders/fs/pdf';
 import { StorageService } from '../storage/storage.service';
@@ -23,6 +24,17 @@ interface DocChunk {
   metadata: Record<string, any>;
 }
 
+interface EmbeddingClient {
+  embedQuery(text: string): Promise<number[]>;
+  embedDocuments(texts: string[]): Promise<number[][]>;
+}
+
+interface QdrantPoint {
+  id: string;
+  vector: number[];
+  payload: Record<string, unknown>;
+}
+
 @Processor('pdf-ingestion', {
   stalledInterval: 300000, // 5 minutes before considering stalled
   maxStalledCount: 2, // Max times to retry stalled jobs
@@ -31,7 +43,12 @@ interface DocChunk {
 export class IngestionProcessor extends WorkerHost {
   private readonly logger = new Logger(IngestionProcessor.name);
   private readonly qdrantClient: QdrantClient;
-  private readonly embeddings: OllamaEmbeddings;
+  private readonly embeddings: EmbeddingClient;
+  private readonly embeddingProvider: string;
+  private readonly embeddingTimeoutMs: number;
+  private readonly chunkEmbeddingTimeoutMs: number;
+  private readonly maxConsecutiveEmbeddingFailures: number;
+  private readonly qdrantUpsertBatchSize: number;
 
   constructor(
     private readonly storageService: StorageService,
@@ -41,12 +58,63 @@ export class IngestionProcessor extends WorkerHost {
     this.qdrantClient = new QdrantClient({
       url: process.env.QDRANT_URL || 'http://localhost:6333',
     });
-    this.embeddings = new OllamaEmbeddings({
-      model: 'mxbai-embed-large',
-      baseUrl: process.env.OLLAMA_HOST || 'http://localhost:11434',
-    });
+    const requestedProvider = (
+      process.env.INGESTION_EMBEDDING_PROVIDER || 'ollama'
+    ).toLowerCase();
 
-    this.logger.log('Ingestion processor initialized');
+    if (requestedProvider === 'openai' && process.env.OPENAI_API_KEY) {
+      const configuredOpenAiDimensions = Number(
+        process.env.INGESTION_OPENAI_EMBEDDING_DIMENSIONS || 1024,
+      );
+      const openAiDimensions =
+        Number.isFinite(configuredOpenAiDimensions) &&
+        configuredOpenAiDimensions > 0
+          ? Math.floor(configuredOpenAiDimensions)
+          : undefined;
+
+      this.embeddings = new OpenAIEmbeddings({
+        model:
+          process.env.INGESTION_OPENAI_EMBEDDING_MODEL ||
+          'text-embedding-3-large',
+        apiKey: process.env.OPENAI_API_KEY,
+        ...(openAiDimensions ? { dimensions: openAiDimensions } : {}),
+      });
+      this.embeddingProvider = 'openai';
+    } else {
+      if (requestedProvider === 'openai' && !process.env.OPENAI_API_KEY) {
+        this.logger.warn(
+          'INGESTION_EMBEDDING_PROVIDER=openai requested but OPENAI_API_KEY is missing; falling back to ollama embeddings',
+        );
+      } else if (requestedProvider !== 'ollama') {
+        this.logger.warn(
+          `Unknown INGESTION_EMBEDDING_PROVIDER='${requestedProvider}', falling back to ollama embeddings`,
+        );
+      }
+
+      this.embeddings = new OllamaEmbeddings({
+        model:
+          process.env.INGESTION_OLLAMA_EMBEDDING_MODEL || 'mxbai-embed-large',
+        baseUrl: process.env.OLLAMA_HOST || 'http://localhost:11434',
+      });
+      this.embeddingProvider = 'ollama';
+    }
+    this.embeddingTimeoutMs = Number(
+      process.env.INGESTION_EMBEDDING_TIMEOUT_MS || 900000,
+    );
+    this.chunkEmbeddingTimeoutMs = Number(
+      process.env.INGESTION_CHUNK_EMBEDDING_TIMEOUT_MS || 330000,
+    );
+    this.maxConsecutiveEmbeddingFailures = Number(
+      process.env.INGESTION_MAX_CONSECUTIVE_EMBEDDING_FAILURES || 2,
+    );
+    this.qdrantUpsertBatchSize = Math.max(
+      1,
+      Number(process.env.INGESTION_QDRANT_UPSERT_BATCH_SIZE || 200),
+    );
+
+    this.logger.log(
+      `Ingestion processor initialized (embedding provider: ${this.embeddingProvider})`,
+    );
   }
 
   async process(job: Job<PdfJobData>): Promise<{
@@ -82,8 +150,8 @@ export class IngestionProcessor extends WorkerHost {
 
       this.logger.log(`Chunking PDF: ${docs.length} pages`);
       const splitter = new RecursiveCharacterTextSplitter({
-        chunkSize: 600,
-        chunkOverlap: 100,
+        chunkSize: 400,
+        chunkOverlap: 60,
       });
       const chunks: DocChunk[] = (await splitter.splitDocuments(
         docs,
@@ -143,7 +211,8 @@ export class IngestionProcessor extends WorkerHost {
       try {
         // Try batch embedding first
         this.logger.log('Attempting batch embedding...');
-        embeddings = await this.embeddings.embedDocuments(
+        embeddings = await this.runBatchEmbeddingWithProgress(
+          job,
           validChunks.map((c: DocChunk) => c.pageContent),
         );
         this.logger.log('Batch embedding successful');
@@ -159,39 +228,22 @@ export class IngestionProcessor extends WorkerHost {
       await job.updateProgress(80);
       this.logger.log('Storing chunks in Qdrant...');
 
-      const validPoints = validChunks
-        .map((chunk: DocChunk, i: number) => {
-          if (!embeddings[i]) {
-            return null;
-          }
-          return {
-            id: uuidv4(),
-            vector: embeddings[i],
-            payload: {
-              page_content: chunk.pageContent,
-              content_hash: fileHash,
-              source_file: fileName,
-              chunk_index: i,
-              // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-              page_number: (chunk.metadata?.loc?.pageNumber as number) ?? 0,
-              r2_object_key: objectKey,
-              ingested_at: new Date().toISOString(),
-            },
-          };
-        })
-        .filter((p) => p !== null);
+      const processedChunks = await this.upsertPointsInBatches(
+        validChunks,
+        embeddings,
+        fileHash,
+        fileName,
+        objectKey,
+        job,
+      );
 
-      await this.qdrantClient.upsert('documents', {
-        points: validPoints,
-      });
-
-      this.logger.log(`Stored ${validPoints.length} chunks in Qdrant`);
+      this.logger.log(`Stored ${processedChunks} chunks in Qdrant`);
 
       // 6. Update database metadata
       await this.ingestionService.updateStatus(
         fileHash,
         'completed',
-        validPoints.length,
+        processedChunks,
       );
 
       // 7. Delete from R2 (cleanup)
@@ -201,13 +253,13 @@ export class IngestionProcessor extends WorkerHost {
       await job.updateProgress(100);
 
       this.logger.log(
-        `Job ${job.id} completed: ${validPoints.length} chunks stored`,
+        `Job ${job.id} completed: ${processedChunks} chunks stored`,
       );
 
       return {
         status: 'success',
         totalChunks: chunks.length,
-        processedChunks: validPoints.length,
+        processedChunks,
         fileHash,
       };
     } catch (error) {
@@ -264,10 +316,17 @@ export class IngestionProcessor extends WorkerHost {
     job: Job<PdfJobData>,
   ): Promise<(number[] | null)[]> {
     const embeddings: (number[] | null)[] = [];
+    let consecutiveFailures = 0;
+
     for (let i = 0; i < chunks.length; i++) {
       try {
-        const emb = await this.embeddings.embedQuery(chunks[i].pageContent);
+        const emb = await this.withTimeout(
+          this.embeddings.embedQuery(chunks[i].pageContent),
+          this.chunkEmbeddingTimeoutMs,
+          `Chunk ${i + 1} embedding timed out after ${this.chunkEmbeddingTimeoutMs}ms`,
+        );
         embeddings.push(emb);
+        consecutiveFailures = 0;
 
         // Update progress to prevent stalling (50% -> 80% range)
         const progress = 50 + Math.floor((i / chunks.length) * 30);
@@ -284,9 +343,132 @@ export class IngestionProcessor extends WorkerHost {
           `Chunk length: ${chunks[i].pageContent.length} characters`,
         );
         embeddings.push(null);
+        consecutiveFailures++;
+
+        if (consecutiveFailures >= this.maxConsecutiveEmbeddingFailures) {
+          throw new Error(
+            `Aborting fallback embedding after ${consecutiveFailures} consecutive chunk failures`,
+          );
+        }
       }
     }
+
+    if (embeddings.every((embedding) => embedding === null)) {
+      throw new Error('All chunk embeddings failed');
+    }
+
     return embeddings;
+  }
+
+  private async withTimeout<T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    timeoutMessage: string,
+  ): Promise<T> {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        setTimeout(() => {
+          reject(new Error(timeoutMessage));
+        }, timeoutMs);
+      }),
+    ]);
+  }
+
+  private async runBatchEmbeddingWithProgress(
+    job: Job<PdfJobData>,
+    chunkContents: string[],
+  ): Promise<(number[] | null)[]> {
+    const startProgress = 50;
+    const maxProgress = 75;
+    const tickMs = 5000;
+
+    let lastProgress = startProgress;
+    await job.updateProgress(lastProgress);
+
+    const interval = setInterval(() => {
+      const nextProgress = Math.min(lastProgress + 1, maxProgress);
+      if (nextProgress > lastProgress) {
+        lastProgress = nextProgress;
+        void job.updateProgress(lastProgress).catch((error: unknown) => {
+          this.logger.warn('Failed to update batch embedding progress', error);
+        });
+      }
+    }, tickMs);
+
+    try {
+      return await this.withTimeout(
+        this.embeddings.embedDocuments(chunkContents),
+        this.embeddingTimeoutMs,
+        `Batch embedding timed out after ${this.embeddingTimeoutMs}ms`,
+      );
+    } finally {
+      clearInterval(interval);
+    }
+  }
+
+  private async upsertPointsInBatches(
+    chunks: DocChunk[],
+    embeddings: (number[] | null)[],
+    fileHash: string,
+    fileName: string,
+    objectKey: string,
+    job: Job<PdfJobData>,
+  ): Promise<number> {
+    const embeddableCount = embeddings.filter(
+      (embedding) => embedding !== null,
+    ).length;
+
+    if (embeddableCount === 0) {
+      throw new Error('No embeddings available to store in Qdrant');
+    }
+
+    const pointsBatch: QdrantPoint[] = [];
+    let storedCount = 0;
+
+    for (let i = 0; i < chunks.length; i++) {
+      const embedding = embeddings[i];
+      if (!embedding) {
+        continue;
+      }
+
+      pointsBatch.push({
+        id: uuidv4(),
+        vector: embedding,
+        payload: {
+          page_content: chunks[i].pageContent,
+          content_hash: fileHash,
+          source_file: fileName,
+          chunk_index: i,
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+          page_number: (chunks[i].metadata?.loc?.pageNumber as number) ?? 0,
+          r2_object_key: objectKey,
+          ingested_at: new Date().toISOString(),
+        },
+      });
+
+      if (pointsBatch.length >= this.qdrantUpsertBatchSize) {
+        await this.qdrantClient.upsert('documents', {
+          points: pointsBatch,
+        });
+        storedCount += pointsBatch.length;
+        pointsBatch.length = 0;
+
+        const progress = 80 + Math.floor((storedCount / embeddableCount) * 15);
+        await job.updateProgress(Math.min(progress, 95));
+      }
+    }
+
+    if (pointsBatch.length > 0) {
+      await this.qdrantClient.upsert('documents', {
+        points: pointsBatch,
+      });
+      storedCount += pointsBatch.length;
+      const progress = 80 + Math.floor((storedCount / embeddableCount) * 15);
+      await job.updateProgress(Math.min(progress, 95));
+    }
+
+    return storedCount;
   }
 
   @OnWorkerEvent('completed')

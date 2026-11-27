@@ -40,6 +40,38 @@ export class GenerateDesignOptionsDto {
   @IsOptional()
   @IsNumber()
   maxIterations?: number = 10;
+
+  @ApiPropertyOptional({
+    description: 'Enable RAG context grounding for design generation',
+    default: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  enableRagContext?: boolean = true;
+
+  @ApiPropertyOptional({
+    description: 'Enable strict requirement-to-design validation loop',
+    default: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  enableValidationLoop?: boolean = true;
+
+  @ApiPropertyOptional({
+    description: 'Minimum validator score required to stop refinement loop',
+    default: 85,
+  })
+  @IsOptional()
+  @IsNumber()
+  validationThreshold?: number = 85;
+
+  @ApiPropertyOptional({
+    description: 'Maximum Planner→Designer→Validator refinement retries',
+    default: 3,
+  })
+  @IsOptional()
+  @IsNumber()
+  maxRefinementCycles?: number = 3;
 }
 
 export class GenerateDesignDto {

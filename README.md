@@ -156,14 +156,58 @@ src/
 
 ## Environment Variables Reference
 
-| Variable                | Description                 | Example                                    |
-| ----------------------- | --------------------------- | ------------------------------------------ |
-| `DESIGN_SERVICE_URL`    | Design service API URL      | `http://localhost:3000`                    |
-| `OLLAMA_HOST`           | Ollama server URL           | `http://ubuntu-server:11434`               |
-| `OLLAMA_MODEL`          | LLM model name              | `mistral-nemo:latest`                      |
-| `QDRANT_URL`            | Qdrant vector store URL     | `http://localhost:6333`                    |
-| `SUPABASE_JWT_AUDIENCE` | Supabase JWT audience claim | `authenticated`                            |
-| `SUPABASE_JWT_ISSUER`   | Supabase JWT issuer URL     | `https://your-project.supabase.co/auth/v1` |
+| Variable                                       | Description                                                | Example                                    |
+| ---------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------ |
+| `DESIGN_SERVICE_URL`                           | Design service API URL                                     | `http://localhost:3000`                    |
+| `OLLAMA_HOST`                                  | Ollama server URL                                          | `http://ubuntu-server:11434`               |
+| `OLLAMA_MODEL`                                 | LLM model name                                             | `mistral-nemo:latest`                      |
+| `QDRANT_URL`                                   | Qdrant vector store URL                                    | `http://localhost:6333`                    |
+| `SUPABASE_JWT_AUDIENCE`                        | Supabase JWT audience claim                                | `authenticated`                            |
+| `SUPABASE_JWT_ISSUER`                          | Supabase JWT issuer URL                                    | `https://your-project.supabase.co/auth/v1` |
+| `INGESTION_EMBEDDING_PROVIDER`                 | Embedding backend for PDF ingestion (`ollama` or `openai`) | `openai`                                   |
+| `INGESTION_OPENAI_EMBEDDING_MODEL`             | OpenAI embedding model used when provider is `openai`      | `text-embedding-3-large`                   |
+| `INGESTION_OLLAMA_EMBEDDING_MODEL`             | Ollama embedding model used when provider is `ollama`      | `mxbai-embed-large`                        |
+| `INGESTION_EMBEDDING_TIMEOUT_MS`               | Batch embedding timeout (ms)                               | `900000`                                   |
+| `INGESTION_CHUNK_EMBEDDING_TIMEOUT_MS`         | Per-chunk embedding timeout (ms)                           | `330000`                                   |
+| `INGESTION_MAX_CONSECUTIVE_EMBEDDING_FAILURES` | Abort threshold for sequential chunk failures              | `2`                                        |
+
+### Toggle ingestion embedding provider
+
+You can switch **PDF ingestion embeddings only** without changing chat model behavior.
+
+Use OpenAI embeddings:
+
+```bash
+INGESTION_EMBEDDING_PROVIDER=openai
+INGESTION_OPENAI_EMBEDDING_MODEL=text-embedding-3-large
+OPENAI_API_KEY=your_key_here
+```
+
+Use Ollama embeddings:
+
+```bash
+INGESTION_EMBEDDING_PROVIDER=ollama
+INGESTION_OLLAMA_EMBEDDING_MODEL=mxbai-embed-large
+OLLAMA_HOST=http://ubuntu-server:11434
+```
+
+Kubernetes quick toggle (worker only):
+
+```bash
+# Switch to OpenAI embeddings
+kubectl -n production set env deploy/llm-service-worker \
+  INGESTION_EMBEDDING_PROVIDER=openai \
+  INGESTION_OPENAI_EMBEDDING_MODEL=text-embedding-3-large
+
+# Switch back to Ollama embeddings
+kubectl -n production set env deploy/llm-service-worker \
+  INGESTION_EMBEDDING_PROVIDER=ollama \
+  INGESTION_OLLAMA_EMBEDDING_MODEL=mxbai-embed-large
+
+kubectl -n production rollout restart deploy/llm-service-worker
+```
+
+> ⚠️ If you switch embedding provider/model, vector dimensions may change. Recreate/reindex the `documents` collection (or use a new collection) before ingesting new PDFs to avoid Qdrant dimension mismatch errors.
 
 ## Authentication
 
@@ -192,6 +236,27 @@ curl -X POST http://localhost:3001/agent/generate-design \
 4. Include the token in the `Authorization: Bearer <token>` header
 
 ## Troubleshooting
+
+### Ingestion Stale-Active Recovery
+
+Use this when job status shows `stale_active` (`queueStatus=active` with missing lock TTL).
+
+```bash
+# 1) Recover stale-active job back to waiting
+curl -X POST http://localhost:3002/ingestion/recover/29 \
+  -H "Authorization: Bearer YOUR_SUPABASE_JWT_TOKEN"
+
+# 2) Check status
+curl http://localhost:3002/ingestion/status/29
+
+# 3) If needed, force retry (creates new job for failed/completed)
+curl -X POST http://localhost:3002/ingestion/retry/29 \
+  -H "Authorization: Bearer YOUR_SUPABASE_JWT_TOKEN"
+
+# 4) Last-resort reset (optionally include ?deleteObject=true&deleteVectors=true)
+curl -X DELETE "http://localhost:3002/ingestion/reset/29" \
+  -H "Authorization: Bearer YOUR_SUPABASE_JWT_TOKEN"
+```
 
 ### Agent Issues
 
@@ -268,6 +333,27 @@ Content-Type: application/json
 GET /agent/health
 ```
 
+#### Agent Debug Traces
+
+```bash
+GET /agent/debug/runs?limit=20
+GET /agent/debug/runs/:runId
+```
+
+- `GET /agent/debug/runs` returns recent run summaries for the authenticated user.
+- `GET /agent/debug/runs/:runId` returns full stage timeline and tool replay payloads.
+
+#### Agent Eval Harness
+
+```bash
+EVAL_AUTH_TOKEN=<supabase_jwt> npm run eval:agent
+```
+
+- Dataset: `scripts/agent-eval.dataset.json`
+- Script: `scripts/agent-eval.ts`
+- Optional reference rubrics: `scripts/rubrics/*.json` (e.g. URL shortener rubric seeded from Gemini example)
+- Dataset entries can include `rubricPath` and `rubricMinCoverage` for intent-level coverage checks.
+
 ### Documentation
 
 - **Swagger UI**: http://localhost:3001/api
@@ -324,3 +410,86 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 ## License
 
 Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+
+---
+
+## Recent Updates (PDF Ingestion + Embedding + RAG)
+
+The sections above remain unchanged from the previous README. The following is appended to document recent additions.
+
+### New Ingestion Endpoints
+
+All paths are now served under global prefix `api/v1`.
+
+- `POST /api/v1/ingestion/upload-url` _(JWT required)_
+  - Accepts `fileName`, `fileHash`
+  - Returns R2 pre-signed upload URL
+  - Handles dedup: returns `duplicate`/`processing` when file already exists
+- `POST /api/v1/ingestion/process` _(JWT required)_
+  - Enqueues PDF processing job in BullMQ queue `pdf-ingestion`
+- `GET /api/v1/ingestion/status/:jobId`
+  - Returns queue state/progress/result/failure reason
+- `GET /api/v1/ingestion/file/:hash`
+  - Returns metadata by content hash
+- `GET /api/v1/ingestion/files`
+  - Lists recent ingested files
+- `POST /api/v1/ingestion/retry/:jobId` _(JWT required)_
+  - Requeues completed/failed ingestion jobs
+
+### PDF Processing Pipeline
+
+1. Client uploads PDF to Cloudflare R2 using pre-signed URL
+2. Queue job is created via BullMQ (`pdf-ingestion`)
+3. Worker downloads file from R2
+4. PDF is parsed and split into chunks
+5. Chunks are embedded using Ollama embeddings model `mxbai-embed-large`
+6. Vectors are upserted into Qdrant collection `documents`
+7. Metadata status is updated in Postgres (`file_uploads`)
+8. Source object is removed from R2 after successful processing
+
+### Querying Embedded Documents (RAG)
+
+- `GET /api/v1/llm/v2/rag?prompt=...` _(SSE streaming with RAG context)_
+- `POST /api/v1/llm/v2/rag-completion` _(non-streaming, Postman-friendly)_
+
+Example:
+
+```bash
+curl -X POST http://localhost:3002/api/v1/llm/v2/rag-completion \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Summarize key points from uploaded PDF"}'
+```
+
+### Runtime Modes
+
+- API mode (default): `WORKER_ONLY=false` → serves HTTP endpoints
+- Worker mode: `WORKER_ONLY=true` → runs queue consumers only (no HTTP server)
+
+### Additional Environment Variables Used by New Flow
+
+```env
+# Queue
+REDIS_HOST=localhost
+REDIS_PORT=6379
+REDIS_PASSWORD=
+
+# Storage (Cloudflare R2)
+CLOUDFLARE_ACCOUNT_ID=
+CLOUDFLARE_R2_ACCESS_KEY_ID=
+CLOUDFLARE_R2_SECRET_ACCESS_KEY=
+CLOUDFLARE_R2_BUCKET_NAME=
+
+# Database for ingestion metadata
+DATABASE_HOST=localhost
+DATABASE_PORT=5432
+DATABASE_USER=postgres
+DATABASE_PASSWORD=postgres
+DATABASE_NAME=llm_service
+
+# Vector DB + Ollama
+QDRANT_URL=http://localhost:6333
+OLLAMA_HOST=http://localhost:11434
+
+# Enable worker-only process
+WORKER_ONLY=false
+```

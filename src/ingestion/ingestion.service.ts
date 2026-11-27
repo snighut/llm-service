@@ -39,6 +39,50 @@ export class IngestionService {
   }
 
   /**
+   * Upsert processing metadata by content hash (idempotent)
+   */
+  async upsertProcessingRecord(data: {
+    contentHash: string;
+    originalFilename: string;
+    uploadedBy: string;
+    jobId: string;
+    r2ObjectKey: string;
+  }): Promise<FileUpload> {
+    const existing = await this.findByHash(data.contentHash);
+
+    if (existing) {
+      await this.fileUploadRepository.update(
+        { content_hash: data.contentHash },
+        {
+          original_filename: data.originalFilename,
+          uploaded_by: data.uploadedBy,
+          job_id: data.jobId,
+          r2_object_key: data.r2ObjectKey,
+          status: 'processing',
+          chunk_count: null,
+          error_message: null,
+        },
+      );
+
+      const updated = await this.findByHash(data.contentHash);
+      if (updated) {
+        return updated;
+      }
+    }
+
+    return this.create({
+      content_hash: data.contentHash,
+      original_filename: data.originalFilename,
+      uploaded_by: data.uploadedBy,
+      job_id: data.jobId,
+      r2_object_key: data.r2ObjectKey,
+      status: 'processing',
+      chunk_count: null,
+      error_message: null,
+    });
+  }
+
+  /**
    * Update file upload status
    */
   async updateStatus(
@@ -47,26 +91,15 @@ export class IngestionService {
     chunkCount?: number,
     errorMessage?: string,
   ): Promise<void> {
+    const resolvedErrorMessage =
+      status === 'completed' ? null : (errorMessage ?? null);
+
     await this.fileUploadRepository.update(
       { content_hash: contentHash },
       {
         status,
         chunk_count: chunkCount,
-        error_message: errorMessage,
-      },
-    );
-  }
-
-  /**
-   * Update file upload for retry with new job ID
-   */
-  async updateForRetry(contentHash: string, newJobId: string): Promise<void> {
-    await this.fileUploadRepository.update(
-      { content_hash: contentHash },
-      {
-        job_id: newJobId,
-        status: 'processing',
-        error_message: undefined,
+        error_message: resolvedErrorMessage,
       },
     );
   }
@@ -79,5 +112,13 @@ export class IngestionService {
       order: { uploaded_at: 'DESC' },
       take: limit,
     });
+  }
+
+  /**
+   * Delete upload metadata by job ID
+   */
+  async deleteByJobId(jobId: string): Promise<number> {
+    const result = await this.fileUploadRepository.delete({ job_id: jobId });
+    return result.affected ?? 0;
   }
 }
