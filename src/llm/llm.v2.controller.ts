@@ -8,6 +8,7 @@ import {
   HttpStatus,
   Header,
   Query,
+  UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import {
@@ -21,6 +22,7 @@ import { LlmV2Service } from './llm.v2.service';
 import { RagService } from './rag.service';
 import { Writable } from 'stream';
 import { LoggerService } from '../logs/logger.service';
+import { AnonymousLlmRateLimitGuard } from './anonymous-llm-rate-limit.guard';
 
 @ApiTags('llm-v2')
 @Controller('llm/v2')
@@ -70,6 +72,7 @@ export class LlmV2Controller {
   }
 
   @Get('rag') // GET is more reliable for mobile carriers
+  @UseGuards(AnonymousLlmRateLimitGuard)
   @ApiOperation({
     summary: 'RAG streaming endpoint (Server-Sent Events)',
     description:

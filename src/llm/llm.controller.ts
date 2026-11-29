@@ -7,6 +7,7 @@ import {
   HttpStatus,
   Header,
   Query,
+  UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import {
@@ -18,6 +19,7 @@ import {
 } from '@nestjs/swagger';
 import { LlmService } from './llm.service';
 import { Logger } from '@nestjs/common';
+import { AnonymousLlmRateLimitGuard } from './anonymous-llm-rate-limit.guard';
 
 @ApiTags('llm')
 @Controller('llm')
@@ -56,6 +58,7 @@ export class LlmController {
   }
 
   @Get('stream') // GET is more reliable for mobile carriers
+  @UseGuards(AnonymousLlmRateLimitGuard)
   @ApiOperation({
     summary: 'Stream LLM response via SSE',
     description: 'Returns text/event-stream output for the provided prompt.',
