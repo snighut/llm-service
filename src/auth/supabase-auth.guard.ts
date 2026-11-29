@@ -35,7 +35,9 @@ export class SupabaseAuthGuard implements CanActivate {
 
   private getJwksClient(): jwksClient.JwksClient {
     if (!this.client) {
-      const jwksUri = `${this.supabaseJwtIssuer}/.well-known/jwks.json`;
+      const jwksUri =
+        process.env.SUPABASE_JWKS_URI ||
+        `${this.supabaseJwtIssuer}/.well-known/jwks.json`;
       this.client = jwksClient.default({ jwksUri });
       this.logger.log(`Initialized JWKS client with URI: ${jwksUri}`);
     }

@@ -12,6 +12,7 @@ import { AgentToolReplayStep, AgentTraceService } from './agent-trace.service';
 import { GenerateDesignDto } from './dto/generate-design.dto';
 import { DesignResultDto } from './dto/design-result.dto';
 import { RagService } from '../llm/rag.service';
+import { llmProvider } from '../llm/provider';
 
 interface ArchitectApiDefinition {
   name: string;
@@ -88,7 +89,6 @@ interface MultiAgentAttempt {
   validation: DesignValidationReport;
   reasoning: string[];
 }
-
 /**
  * Agent Service - Orchestrates LLM with tool calling for design generation
  */
@@ -107,7 +107,7 @@ export class AgentService {
     private readonly traceService: AgentTraceService,
   ) {
     // Determine which LLM provider to use
-    this.provider = process.env.LLM_PROVIDER || 'ollama';
+    this.provider = llmProvider();
 
     // Initialize LLM based on provider
     if (this.provider === 'openai') {

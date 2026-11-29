@@ -4,6 +4,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { QdrantClient } from '@qdrant/js-client-rest';
 import { OllamaEmbeddings } from '@langchain/ollama';
 import { OpenAIEmbeddings } from '@langchain/openai';
+import { createEmbeddings, llmProvider } from '../llm/provider';
 import { RecursiveCharacterTextSplitter } from '@langchain/textsplitters';
 import { PDFLoader } from '@langchain/community/document_loaders/fs/pdf';
 import { StorageService } from '../storage/storage.service';
@@ -57,12 +58,15 @@ export class IngestionProcessor extends WorkerHost {
     super();
     this.qdrantClient = new QdrantClient({
       url: process.env.QDRANT_URL || 'http://localhost:6333',
+      apiKey: process.env.QDRANT_API_KEY,
     });
-    const requestedProvider = (
-      process.env.INGESTION_EMBEDDING_PROVIDER || 'ollama'
-    ).toLowerCase();
+    const requestedProvider =
+      process.env.INGESTION_EMBEDDING_PROVIDER?.toLowerCase();
 
-    if (requestedProvider === 'openai' && process.env.OPENAI_API_KEY) {
+    if (!requestedProvider) {
+      this.embeddings = createEmbeddings();
+      this.embeddingProvider = llmProvider();
+    } else if (requestedProvider === 'openai' && process.env.OPENAI_API_KEY) {
       const configuredOpenAiDimensions = Number(
         process.env.INGESTION_OPENAI_EMBEDDING_DIMENSIONS || 1024,
       );

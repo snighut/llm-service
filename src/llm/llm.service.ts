@@ -2,12 +2,20 @@ import { Injectable, InternalServerErrorException } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
 import { firstValueFrom } from 'rxjs';
 import { Readable, Transform } from 'stream';
+import { StringOutputParser } from '@langchain/core/output_parsers';
+import { createTextModel, llmProvider } from './provider';
 
 @Injectable()
 export class LlmService {
   constructor(private readonly httpService: HttpService) {}
 
   async completion(prompt: string): Promise<any> {
+    if (llmProvider() === 'openai') {
+      const response = await createTextModel()
+        .pipe(new StringOutputParser())
+        .invoke(prompt);
+      return { response };
+    }
     const url = process.env.OLLAMA_HOST;
     try {
       const response = await firstValueFrom(
@@ -31,6 +39,19 @@ export class LlmService {
   }
 
   async streamTokens(prompt: string): Promise<Readable> {
+    if (llmProvider() === 'openai') {
+      const stream = await createTextModel()
+        .pipe(new StringOutputParser())
+        .stream(prompt);
+      return Readable.from(
+        (async function* () {
+          for await (const chunk of stream) {
+            yield `data: ${chunk.replace(/\n/g, '\ndata: ')}\n\n`;
+          }
+          yield 'data: [DONE]\n\n';
+        })(),
+      );
+    }
     const url = process.env.OLLAMA_HOST;
     try {
       const response = await firstValueFrom(

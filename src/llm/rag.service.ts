@@ -5,7 +5,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { QdrantClient, Schemas } from '@qdrant/js-client-rest';
-import { Ollama, OllamaEmbeddings } from '@langchain/ollama';
+import { createEmbeddings, createTextModel } from './provider';
 import { StringOutputParser } from '@langchain/core/output_parsers';
 import {
   RunnableSequence,
@@ -19,8 +19,8 @@ type Document = Schemas['ScoredPoint'] & { payload: { page_content: string } };
 export class RagService implements OnModuleInit {
   private readonly logger = new Logger(RagService.name);
   private readonly qdrantClient: QdrantClient;
-  private readonly ollama: Ollama;
-  private readonly embeddings: OllamaEmbeddings;
+  private readonly llm: ReturnType<typeof createTextModel>;
+  private readonly embeddings: ReturnType<typeof createEmbeddings>;
   private readonly collectionName = 'documents';
   private readonly minRequiredPoints = Number(
     process.env.RAG_MIN_REQUIRED_POINTS || '1',
@@ -30,15 +30,10 @@ export class RagService implements OnModuleInit {
     try {
       this.qdrantClient = new QdrantClient({
         url: process.env.QDRANT_URL,
+        apiKey: process.env.QDRANT_API_KEY,
       });
-      this.ollama = new Ollama({
-        baseUrl: process.env.OLLAMA_HOST,
-        model: 'mistral-nemo:latest',
-      });
-      this.embeddings = new OllamaEmbeddings({
-        model: 'mxbai-embed-large',
-        baseUrl: process.env.OLLAMA_HOST,
-      });
+      this.llm = createTextModel();
+      this.embeddings = createEmbeddings();
     } catch (err) {
       console.error('Error initializing RagService:', err);
       throw err;
@@ -149,7 +144,7 @@ Question: {question}`;
         question: new RunnablePassthrough(),
       },
       prompt,
-      this.ollama,
+      this.llm,
       new StringOutputParser(),
     ]);
 
@@ -175,7 +170,7 @@ Question: {question}`;
         question: new RunnablePassthrough(),
       },
       prompt,
-      this.ollama,
+      this.llm,
       new StringOutputParser(),
     ]);
 
