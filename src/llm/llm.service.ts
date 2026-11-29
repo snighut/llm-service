@@ -3,15 +3,23 @@ import { HttpService } from '@nestjs/axios';
 import { firstValueFrom } from 'rxjs';
 import { Readable, Transform } from 'stream';
 import { StringOutputParser } from '@langchain/core/output_parsers';
-import { createTextModel, llmProvider } from './provider';
+import {
+  createTextModel,
+  llmProvider,
+  resolveTextProvider,
+  TextProvider,
+} from './provider';
 
 @Injectable()
 export class LlmService {
   constructor(private readonly httpService: HttpService) {}
 
-  async completion(prompt: string): Promise<any> {
-    if (llmProvider() === 'openai') {
-      const response = await createTextModel()
+  async completion(prompt: string, provider?: TextProvider): Promise<any> {
+    const selectedProvider = provider
+      ? resolveTextProvider(provider)
+      : llmProvider();
+    if (selectedProvider !== 'ollama') {
+      const response = await createTextModel(selectedProvider)
         .pipe(new StringOutputParser())
         .invoke(prompt);
       return { response };
@@ -38,9 +46,15 @@ export class LlmService {
     }
   }
 
-  async streamTokens(prompt: string): Promise<Readable> {
-    if (llmProvider() === 'openai') {
-      const stream = await createTextModel()
+  async streamTokens(
+    prompt: string,
+    provider?: TextProvider,
+  ): Promise<Readable> {
+    const selectedProvider = provider
+      ? resolveTextProvider(provider)
+      : llmProvider();
+    if (selectedProvider !== 'ollama') {
+      const stream = await createTextModel(selectedProvider)
         .pipe(new StringOutputParser())
         .stream(prompt);
       return Readable.from(

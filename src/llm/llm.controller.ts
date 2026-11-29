@@ -18,6 +18,7 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { LlmService } from './llm.service';
+import { TextProvider } from './provider';
 import { Logger } from '@nestjs/common';
 import { AnonymousLlmRateLimitGuard } from './anonymous-llm-rate-limit.guard';
 
@@ -75,7 +76,11 @@ export class LlmController {
   @Header('Cache-Control', 'no-cache, no-transform') // no-transform tells Cloudflare not to buffer
   @Header('Connection', 'keep-alive') // Explicitly for Safari
   @Header('X-Accel-Buffering', 'no') // Disables Nginx/proxy buffering
-  async stream(@Query('prompt') prompt: string, @Res() res: Response) {
+  async stream(
+    @Query('prompt') prompt: string,
+    @Query('provider') provider: TextProvider | undefined,
+    @Res() res: Response,
+  ) {
     this.logger.log(`stream endpoint called with prompt: ${prompt}`);
     // 1. Force remove headers that cause instant HTTP/2 protocol errors in Safari/Chrome
     res.removeHeader('Connection');
@@ -93,7 +98,7 @@ export class LlmController {
       res.flushHeaders();
 
       // 3. Start the LLM stream
-      const stream = await this.llmService.streamTokens(prompt);
+      const stream = await this.llmService.streamTokens(prompt, provider);
 
       // 4. Pipe the data
       stream.pipe(res);
