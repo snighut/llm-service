@@ -7,11 +7,13 @@ import { MAX_ATTACHMENT_PAGES } from './attachment.constants';
 async function renderPdf() {
   const buffer: unknown = workerData;
   if (!(buffer instanceof Uint8Array)) throw new Error('Invalid PDF input');
-  const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const { getDocument, VerbosityLevel } =
+    await import('pdfjs-dist/legacy/build/pdf.mjs');
   const packageRoot = dirname(require.resolve('pdfjs-dist/package.json'));
   const task = getDocument({
     data: new Uint8Array(buffer),
     isEvalSupported: false,
+    verbosity: VerbosityLevel.ERRORS,
     useSystemFonts: true,
     maxImageSize: 20_000_000,
     standardFontDataUrl: join(packageRoot, 'standard_fonts') + sep,
@@ -72,11 +74,8 @@ async function renderPdf() {
   }
 }
 
-void renderPdf().catch((error: unknown) => {
-  console.warn(
-    'PDF attachment rendering failed',
-    error instanceof Error ? error.message : 'Unknown error',
-  );
+void renderPdf().catch(() => {
+  console.warn('PDF attachment rendering failed');
   parentPort?.postMessage({
     error: 'The PDF is invalid, password-protected, or cannot be rendered',
   });
