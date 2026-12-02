@@ -29,6 +29,8 @@ test('renders all four PDF pages in a bounded worker', async () => {
     const metadata = await sharp(image).metadata();
     assert.equal(metadata.format, 'png');
     assert.ok(Math.max(metadata.width, metadata.height) <= 896);
+    const stats = await sharp(image).stats();
+    assert.ok(stats.channels[2].min < 128, 'PDF text must render, not just the blue shape');
   }
 });
 

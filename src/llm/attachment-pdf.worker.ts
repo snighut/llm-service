@@ -14,7 +14,7 @@ async function renderPdf() {
     data: new Uint8Array(buffer),
     isEvalSupported: false,
     verbosity: VerbosityLevel.ERRORS,
-    useSystemFonts: true,
+    useSystemFonts: false,
     maxImageSize: 20_000_000,
     standardFontDataUrl: join(packageRoot, 'standard_fonts') + sep,
     cMapUrl: join(packageRoot, 'cmaps') + sep,
