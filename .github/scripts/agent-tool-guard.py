@@ -16,6 +16,10 @@ INVALID = "Tool input could not be checked safely. Correct the input before cont
 
 def private_file(path):
     normalized = path.replace("\\", "/").rstrip("/")
+    if re.match(r"^[a-z][a-z0-9+.-]*://", normalized, re.I):
+        if not normalized.lower().startswith("file://"):
+            return False
+        normalized = normalized[7:]
     name = PurePosixPath(normalized).name.lower()
     if name.endswith(".pub") or name in (".env.example", ".env.sample", ".env.template"):
         return False
@@ -24,7 +28,9 @@ def private_file(path):
         or name in ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
                     ".git-credentials", ".netrc", ".npmrc", ".pypirc",
                     "credentials", "credentials.json", "credentials.yaml",
-                    "credentials.yml", "credential", "kubeconfig", "auth.json")
+                    "credentials.yml", "credential", "kubeconfig", "auth.json",
+                    "api-key", "api_key", "password", "token")
+        or name.endswith(("-password", "_password", "-api-key", "_api_key"))
         or name.endswith((".pem", ".key", ".p12", ".pfx"))
         or "/.kube/config" in normalized.lower()
         or normalized.lower().startswith("/proc/") and name == "environ"
