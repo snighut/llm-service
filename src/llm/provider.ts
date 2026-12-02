@@ -1,5 +1,6 @@
 import { Ollama, OllamaEmbeddings } from '@langchain/ollama';
 import { ChatOpenAI, OpenAIEmbeddings } from '@langchain/openai';
+import { ModelTelemetry } from './model-telemetry';
 
 export type TextProvider = 'ollama' | 'openai' | 'qwen';
 
@@ -23,24 +24,40 @@ export function llmProvider(): TextProvider {
 
 export function createTextModel(
   provider: TextProvider = llmProvider(),
-  options: { maxTokens?: number; timeout?: number; maxRetries?: number } = {},
+  options: {
+    maxTokens?: number;
+    timeout?: number;
+    maxRetries?: number;
+    telemetryModality?: 'text' | 'image' | 'pdf';
+  } = {},
 ) {
+  const { telemetryModality, ...modelOptions } = options;
   if (provider === 'openai' || provider === 'qwen') {
     const isQwen = provider === 'qwen';
+    const model = isQwen
+      ? process.env.QWEN_MODEL || 'qwen2.5-7b-instruct'
+      : process.env.OPENAI_MODEL || 'gpt-4o-mini';
     return new ChatOpenAI({
-      model: isQwen
-        ? process.env.QWEN_MODEL || 'qwen2.5-7b-instruct'
-        : process.env.OPENAI_MODEL || 'gpt-4o-mini',
+      model,
       apiKey: isQwen ? process.env.QWEN_API_KEY : process.env.OPENAI_API_KEY,
       ...(isQwen && process.env.QWEN_BASE_URL
         ? { configuration: { baseURL: process.env.QWEN_BASE_URL } }
         : {}),
-      ...options,
+      streamUsage: true,
+      callbacks: [new ModelTelemetry(provider, model, telemetryModality)],
+      ...modelOptions,
     });
   }
   return new Ollama({
     baseUrl: process.env.OLLAMA_HOST || 'http://localhost:11434',
     model: process.env.OLLAMA_MODEL || 'mistral-nemo:latest',
+    callbacks: [
+      new ModelTelemetry(
+        provider,
+        process.env.OLLAMA_MODEL || 'mistral-nemo:latest',
+        telemetryModality,
+      ),
+    ],
   });
 }
 

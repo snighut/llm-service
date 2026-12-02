@@ -45,6 +45,8 @@ export class AttachmentAnswerService {
         maxTokens: 768,
         timeout: 120_000,
         maxRetries: 0,
+        telemetryModality:
+          file.mimetype === 'application/pdf' ? 'pdf' : 'image',
       }).pipe(new StringOutputParser());
       let response: string;
       try {

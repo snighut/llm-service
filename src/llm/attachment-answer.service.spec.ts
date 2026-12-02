@@ -61,6 +61,7 @@ describe('AttachmentAnswerService', () => {
       maxTokens: 768,
       timeout: 120_000,
       maxRetries: 0,
+      telemetryModality: 'image',
     });
     expect(mockInvoke.mock.calls[0][0][1].content).toEqual([
       {
