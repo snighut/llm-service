@@ -4,6 +4,7 @@ import {
   INestApplication,
   UnauthorizedException,
   UseGuards,
+  ExecutionContext,
 } from '@nestjs/common';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
 import { ConfigService } from '@nestjs/config';
@@ -14,6 +15,7 @@ import { SupabaseAuthGuard } from '../auth/supabase-auth.guard';
 import { AnonymousLlmRateLimitGuard } from './anonymous-llm-rate-limit.guard';
 import { LlmController } from './llm.controller';
 import { LlmV2Controller } from './llm.v2.controller';
+import { AttachmentAnswerController } from './attachment-answer.controller';
 
 const mockEval = jest.fn<
   Promise<number>,
@@ -46,8 +48,10 @@ class TestController {
 describe('AnonymousLlmRateLimitGuard', () => {
   let app: INestApplication;
   const authGuard = { canActivate: jest.fn() };
+  const previousExemptEmails = process.env.LLM_RATE_LIMIT_EXEMPT_EMAILS;
 
   beforeEach(async () => {
+    process.env.LLM_RATE_LIMIT_EXEMPT_EMAILS = 'owner@example.test';
     mockEval.mockReset();
     authGuard.canActivate.mockReset();
     const module = await Test.createTestingModule({
@@ -64,6 +68,31 @@ describe('AnonymousLlmRateLimitGuard', () => {
 
   afterEach(async () => {
     await app.close();
+    if (previousExemptEmails === undefined)
+      delete process.env.LLM_RATE_LIMIT_EXEMPT_EMAILS;
+    else process.env.LLM_RATE_LIMIT_EXEMPT_EMAILS = previousExemptEmails;
+  });
+
+  it('exempts only an authenticated allowlisted email, never a request-supplied identity', async () => {
+    authGuard.canActivate.mockImplementation((context: ExecutionContext) => {
+      context
+        .switchToHttp()
+        .getRequest<{ user: { sub: string; email: string } }>().user = {
+        sub: 'verified-owner',
+        email: 'OWNER@EXAMPLE.TEST',
+      };
+      return Promise.resolve(true);
+    });
+    await request(app.getHttpServer() as Server)
+      .get('/chat')
+      .set('Authorization', 'Bearer valid')
+      .expect(200);
+    expect(mockEval).not.toHaveBeenCalled();
+    mockEval.mockResolvedValue(1000);
+    await request(app.getHttpServer() as Server)
+      .get('/chat?email=owner@example.test')
+      .expect(429);
+    expect(mockEval).toHaveBeenCalledTimes(1);
   });
 
   it('protects both actual LLM endpoints', () => {
@@ -78,7 +107,21 @@ describe('AnonymousLlmRateLimitGuard', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, chat)).toContain(
       AnonymousLlmRateLimitGuard,
     );
+    const conversation = Object.getOwnPropertyDescriptor(
+      LlmController.prototype,
+      'streamConversation',
+    )?.value as object;
+    expect(Reflect.getMetadata(GUARDS_METADATA, conversation)).toContain(
+      AnonymousLlmRateLimitGuard,
+    );
     expect(Reflect.getMetadata(GUARDS_METADATA, knowledge)).toContain(
+      AnonymousLlmRateLimitGuard,
+    );
+    const attachment = Object.getOwnPropertyDescriptor(
+      AttachmentAnswerController.prototype,
+      'answer',
+    )?.value as object;
+    expect(Reflect.getMetadata(GUARDS_METADATA, attachment)).toContain(
       AnonymousLlmRateLimitGuard,
     );
   });
@@ -103,14 +146,45 @@ describe('AnonymousLlmRateLimitGuard', () => {
     expect(authGuard.canActivate).not.toHaveBeenCalled();
   });
 
-  it('allows a verified token without consuming the anonymous quota', async () => {
-    authGuard.canActivate.mockResolvedValue(true);
+  it('limits verified users separately without consuming the anonymous quota', async () => {
+    let subject = 'verified-user-a';
+    authGuard.canActivate.mockImplementation((context: ExecutionContext) => {
+      context.switchToHttp().getRequest<{ user: { sub: string } }>().user = {
+        sub: subject,
+      };
+      return Promise.resolve(true);
+    });
+    mockEval.mockResolvedValue(0);
     await request(app.getHttpServer() as Server)
       .get('/chat')
       .set('Authorization', 'Bearer valid')
       .expect(200);
-    expect(authGuard.canActivate).toHaveBeenCalledTimes(1);
-    expect(mockEval).not.toHaveBeenCalled();
+    subject = 'verified-user-b';
+    await request(app.getHttpServer() as Server)
+      .get('/chat')
+      .set('Authorization', 'Bearer another')
+      .expect(200);
+    expect(authGuard.canActivate).toHaveBeenCalledTimes(2);
+    const keys = mockEval.mock.calls.map((call) => call[2]);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(keys[0]).toMatch(/^llm:authenticated-chat-rate-limit:/);
+    expect(keys[0]).not.toContain('verified-user-a');
+    expect(mockEval.mock.calls[0][4]).toBe(10);
+  });
+
+  it('protects legacy inference routes as well as the conversational route', () => {
+    for (const [controller, methods] of [
+      [LlmController.prototype, ['completion']],
+      [LlmV2Controller.prototype, ['stream', 'completion', 'ragCompletion']],
+    ] as const) {
+      for (const method of methods) {
+        const handler = Object.getOwnPropertyDescriptor(controller, method)
+          ?.value as object;
+        expect(Reflect.getMetadata(GUARDS_METADATA, handler)).toContain(
+          AnonymousLlmRateLimitGuard,
+        );
+      }
+    }
   });
 
   it('rejects invalid credentials rather than bypassing the limit', async () => {

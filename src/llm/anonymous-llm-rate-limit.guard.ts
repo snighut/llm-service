@@ -7,11 +7,12 @@ import {
   Logger,
   OnModuleDestroy,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { Request, Response } from 'express';
 import Redis from 'ioredis';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { SupabaseAuthGuard } from '../auth/supabase-auth.guard';
 
 const RATE_LIMIT_KEY = 'llm:anonymous-chat-rate-limit';
@@ -38,11 +39,19 @@ export class AnonymousLlmRateLimitGuard
 {
   private readonly logger = new Logger(AnonymousLlmRateLimitGuard.name);
   private readonly redis: Redis;
+  private readonly exemptEmails: Set<string>;
 
   constructor(
     config: ConfigService,
     private readonly authGuard: SupabaseAuthGuard,
   ) {
+    this.exemptEmails = new Set(
+      config
+        .get<string>('LLM_RATE_LIMIT_EXEMPT_EMAILS', '')
+        .split(',')
+        .map((value) => value.trim().toLowerCase())
+        .filter(Boolean),
+    );
     this.redis = new Redis({
       host: config.get<string>('REDIS_HOST', 'localhost'),
       port: Number(config.get('REDIS_PORT', 6379)),
@@ -57,9 +66,30 @@ export class AnonymousLlmRateLimitGuard
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const http = context.switchToHttp();
-    const request = http.getRequest<Request>();
+    const request = http.getRequest<Request & { user?: unknown }>();
+    let key = RATE_LIMIT_KEY;
+    let limit = LIMIT;
     if (request.headers.authorization !== undefined) {
-      return this.authGuard.canActivate(context);
+      if (!(await this.authGuard.canActivate(context))) return false;
+      const user = request.user;
+      if (
+        !user ||
+        typeof user !== 'object' ||
+        !('sub' in user) ||
+        typeof user.sub !== 'string' ||
+        !user.sub
+      ) {
+        throw new UnauthorizedException('A verified user identity is required');
+      }
+      if (
+        'email' in user &&
+        typeof user.email === 'string' &&
+        this.exemptEmails.has(user.email.trim().toLowerCase())
+      ) {
+        return true;
+      }
+      key = `llm:authenticated-chat-rate-limit:${createHash('sha256').update(user.sub).digest('hex')}`;
+      limit = 10;
     }
 
     let retryAfterMs: number;
@@ -67,9 +97,9 @@ export class AnonymousLlmRateLimitGuard
       const result = await this.redis.eval(
         RATE_LIMIT_SCRIPT,
         1,
-        RATE_LIMIT_KEY,
+        key,
         WINDOW_MS,
-        LIMIT,
+        limit,
         randomUUID(),
       );
       if (
@@ -80,14 +110,9 @@ export class AnonymousLlmRateLimitGuard
         throw new Error('Invalid response from anonymous LLM rate limiter');
       }
       retryAfterMs = result;
-    } catch (error) {
-      this.logger.error(
-        'Anonymous LLM rate limiter unavailable',
-        error instanceof Error ? error.stack : String(error),
-      );
-      throw new ServiceUnavailableException(
-        'Anonymous chat is temporarily unavailable',
-      );
+    } catch {
+      this.logger.error('LLM rate limiter unavailable');
+      throw new ServiceUnavailableException('Chat is temporarily unavailable');
     }
 
     if (retryAfterMs > 0) {

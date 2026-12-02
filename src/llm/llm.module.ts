@@ -8,6 +8,9 @@ import { LlmV2Service } from './llm.v2.service';
 import { LoggerService } from '../logs/logger.service';
 import { AuthModule } from '../auth/auth.module';
 import { AnonymousLlmRateLimitGuard } from './anonymous-llm-rate-limit.guard';
+import { AttachmentAnswerController } from './attachment-answer.controller';
+import { AttachmentAnswerService } from './attachment-answer.service';
+import { AttachmentRendererService } from './attachment-renderer.service';
 
 @Module({
   imports: [HttpModule, AuthModule],
@@ -17,8 +20,10 @@ import { AnonymousLlmRateLimitGuard } from './anonymous-llm-rate-limit.guard';
     RagService,
     LoggerService,
     AnonymousLlmRateLimitGuard,
+    AttachmentAnswerService,
+    AttachmentRendererService,
   ],
-  controllers: [LlmController, LlmV2Controller],
+  controllers: [LlmController, LlmV2Controller, AttachmentAnswerController],
   exports: [RagService],
 })
 export class LlmModule {}

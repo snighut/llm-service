@@ -21,7 +21,10 @@ export function llmProvider(): TextProvider {
   return resolveTextProvider();
 }
 
-export function createTextModel(provider: TextProvider = llmProvider()) {
+export function createTextModel(
+  provider: TextProvider = llmProvider(),
+  options: { maxTokens?: number; timeout?: number; maxRetries?: number } = {},
+) {
   if (provider === 'openai' || provider === 'qwen') {
     const isQwen = provider === 'qwen';
     return new ChatOpenAI({
@@ -32,6 +35,7 @@ export function createTextModel(provider: TextProvider = llmProvider()) {
       ...(isQwen && process.env.QWEN_BASE_URL
         ? { configuration: { baseURL: process.env.QWEN_BASE_URL } }
         : {}),
+      ...options,
     });
   }
   return new Ollama({

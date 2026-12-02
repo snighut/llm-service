@@ -94,7 +94,7 @@ export class LlmV2Controller {
   @Header('Connection', 'keep-alive') // Explicitly for Safari
   @Header('X-Accel-Buffering', 'no') // Disables Nginx/proxy buffering
   async rag(@Query('prompt') prompt: string, @Res() res: Response) {
-    this.logger.log(`rag endpoint called with prompt: ${prompt}`);
+    this.logger.log('RAG streaming requested');
     // 1. Force remove headers that cause instant HTTP/2 protocol errors in Safari/Chrome
     res.removeHeader('Connection');
     res.removeHeader('Transfer-Encoding');
@@ -129,10 +129,7 @@ export class LlmV2Controller {
         err instanceof HttpException
           ? err.getStatus()
           : HttpStatus.INTERNAL_SERVER_ERROR;
-      const message =
-        typeof err === 'object' && err !== null && 'message' in err
-          ? String((err as { message?: unknown }).message)
-          : 'Unknown error';
+      const message = 'Inference request failed';
 
       // Only send error if headers haven't been sent yet
       if (!res.headersSent) {
@@ -144,6 +141,7 @@ export class LlmV2Controller {
   }
 
   @Get('stream') // GET is more reliable for mobile carriers
+  @UseGuards(AnonymousLlmRateLimitGuard)
   @ApiOperation({
     summary: 'Basic LLM streaming endpoint (Server-Sent Events)',
     description:
@@ -165,7 +163,7 @@ export class LlmV2Controller {
   @Header('Connection', 'keep-alive') // Explicitly for Safari
   @Header('X-Accel-Buffering', 'no') // Disables Nginx/proxy buffering
   async stream(@Query('prompt') prompt: string, @Res() res: Response) {
-    this.logger.log(`stream endpoint called with prompt: ${prompt}`);
+    this.logger.log('Chat streaming requested');
     // 1. Force remove headers that cause instant HTTP/2 protocol errors in Safari/Chrome
     res.removeHeader('Connection');
     res.removeHeader('Transfer-Encoding');
@@ -193,11 +191,8 @@ export class LlmV2Controller {
           stream.destroy();
         }
       });
-    } catch (err: unknown) {
-      const message =
-        typeof err === 'object' && err !== null && 'message' in err
-          ? String((err as { message?: unknown }).message)
-          : 'Unknown error';
+    } catch {
+      const message = 'Inference request failed';
 
       // Only send error if headers haven't been sent yet
       if (!res.headersSent) {
@@ -209,6 +204,7 @@ export class LlmV2Controller {
   }
 
   @Post('completion')
+  @UseGuards(AnonymousLlmRateLimitGuard)
   @ApiOperation({
     summary: 'Basic LLM completion (non-streaming)',
     description: 'Returns complete LLM response without RAG context.',
@@ -232,11 +228,8 @@ export class LlmV2Controller {
     try {
       const result: unknown = await this.llmService.completion(prompt);
       res.json(result);
-    } catch (err: unknown) {
-      const message =
-        typeof err === 'object' && err !== null && 'message' in err
-          ? String((err as { message?: unknown }).message)
-          : 'Unknown error';
+    } catch {
+      const message = 'Inference request failed';
       res
         .status(HttpStatus.INTERNAL_SERVER_ERROR)
         .json({ error: 'LLM node error', details: message });
@@ -244,6 +237,7 @@ export class LlmV2Controller {
   }
 
   @Post('rag-completion')
+  @UseGuards(AnonymousLlmRateLimitGuard)
   @ApiOperation({
     summary: 'RAG completion (non-streaming, Postman compatible)',
     description:
@@ -277,7 +271,7 @@ export class LlmV2Controller {
   @ApiResponse({ status: 400, description: 'Prompt required' })
   @ApiResponse({ status: 500, description: 'RAG completion error' })
   async ragCompletion(@Body('prompt') prompt: string, @Res() res: Response) {
-    this.logger.log(`rag-completion endpoint called with prompt: ${prompt}`);
+    this.logger.log('RAG completion requested');
     if (!prompt) {
       return res
         .status(HttpStatus.BAD_REQUEST)
@@ -292,11 +286,8 @@ export class LlmV2Controller {
         err instanceof HttpException
           ? err.getStatus()
           : HttpStatus.INTERNAL_SERVER_ERROR;
-      const message =
-        typeof err === 'object' && err !== null && 'message' in err
-          ? String((err as { message?: unknown }).message)
-          : 'Unknown error';
-      this.logger.error(`RAG completion error: ${message}`);
+      const message = 'Inference request failed';
+      this.logger.error('RAG completion failed');
       return res
         .status(statusCode)
         .json({ error: 'RAG completion error', details: message });

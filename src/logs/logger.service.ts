@@ -26,4 +26,19 @@ export class LoggerService extends ConsoleLogger {
   verbose(message: string) {
     logger.verbose(message);
   }
+
+  securityEvent(fields: {
+    request_id: string;
+    route: string;
+    method: string;
+    status: number;
+    reason: string;
+    actor: 'anonymous' | 'authenticated' | 'unverified';
+  }) {
+    logger.warn('Request rejected by a security guardrail', {
+      event: 'security.request_rejected',
+      outcome: 'blocked',
+      ...fields,
+    });
+  }
 }

@@ -66,5 +66,5 @@ test('experimental OpenAI provider handles chat and embeddings', async (t) => {
   delete process.env.OPENAI_API_KEY;
   assert.throws(() => llmProvider(), /OPENAI_API_KEY/);
   process.env.LLM_PROVIDER = 'unknown';
-  assert.throws(() => llmProvider(), /Unsupported LLM_PROVIDER/);
+  assert.throws(() => llmProvider(), /Unsupported LLM provider/);
 });

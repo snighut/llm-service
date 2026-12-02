@@ -9,6 +9,8 @@ import {
   resolveTextProvider,
   TextProvider,
 } from './provider';
+import { HumanMessage, SystemMessage } from '@langchain/core/messages';
+import { ChatHistoryMessage, historyMessages } from './chat-history';
 
 @Injectable()
 export class LlmService {
@@ -19,7 +21,11 @@ export class LlmService {
       ? resolveTextProvider(provider)
       : llmProvider();
     if (selectedProvider !== 'ollama') {
-      const response = await createTextModel(selectedProvider)
+      const response = await createTextModel(selectedProvider, {
+        maxTokens: 1024,
+        timeout: 120_000,
+        maxRetries: 0,
+      })
         .pipe(new StringOutputParser())
         .invoke(prompt);
       return { response };
@@ -38,8 +44,8 @@ export class LlmService {
         ),
       );
       return response.data;
-    } catch (error) {
-      console.error('LLM Completion Error:', (error as Error).message);
+    } catch {
+      console.error('LLM completion upstream request failed');
       throw new InternalServerErrorException(
         'Failed to get completion from LLM node',
       );
@@ -49,14 +55,25 @@ export class LlmService {
   async streamTokens(
     prompt: string,
     provider?: TextProvider,
+    history: ChatHistoryMessage[] = [],
   ): Promise<Readable> {
     const selectedProvider = provider
       ? resolveTextProvider(provider)
       : llmProvider();
-    if (selectedProvider !== 'ollama') {
-      const stream = await createTextModel(selectedProvider)
+    if (selectedProvider !== 'ollama' || history.length) {
+      const stream = await createTextModel(selectedProvider, {
+        maxTokens: 1024,
+        timeout: 120_000,
+        maxRetries: 0,
+      })
         .pipe(new StringOutputParser())
-        .stream(prompt);
+        .stream([
+          new SystemMessage(
+            'You are a conversational assistant. You have no tools, shell, filesystem or infrastructure access. Respond with text only; never claim to execute actions.',
+          ),
+          ...historyMessages(history),
+          new HumanMessage(prompt),
+        ]);
       return Readable.from(
         (async function* () {
           for await (const chunk of stream) {
@@ -106,7 +123,7 @@ export class LlmService {
               }
             }
           } catch {
-            console.warn('Could not parse chunk:', chunk.toString());
+            console.warn('Could not parse an upstream response chunk');
           }
           callback();
         },
@@ -121,8 +138,8 @@ export class LlmService {
       outputStream.on('close', () => clearInterval(heartbeat));
       outputStream.on('end', () => clearInterval(heartbeat));
       return outputStream;
-    } catch (error) {
-      console.error('LLM Connection Error:', (error as Error).message);
+    } catch {
+      console.error('LLM connection upstream request failed');
       throw new InternalServerErrorException('Failed to connect to LLM node');
     }
   }

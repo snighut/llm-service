@@ -8,6 +8,73 @@ http://llm-service:3001  # Kubernetes
 
 ## Endpoints
 
+### Image and PDF chat
+
+`POST /api/v1/llm/attachment-answer` accepts multipart fields `file` and
+`prompt` (1-2,000 characters). Send one PNG, JPEG, WebP or PDF up to 10 MiB.
+PDFs must contain at most four pages; larger documents are rejected, not
+truncated. Images are limited to 20 megapixels. Animated images and
+password-protected PDFs are not supported.
+
+```bash
+curl http://localhost:3002/api/v1/llm/attachment-answer \
+  -F 'file=@room.jpg;type=image/jpeg' \
+  -F 'prompt=Describe this room.'
+```
+
+Returns HTTP 200 with `{ "response": "...", "attachment": { "name": "room.jpg",
+"type": "image/jpeg", "pages": 1 } }`. Files are processed in memory, normalized
+to page images, and sent only to configured local Qwen; they are not stored,
+queued for ingestion, or added to RAG. PDFs with three or four pages use lower
+page resolution to fit the model's context window.
+
+This endpoint uses the same shared two-per-minute anonymous chat quota.
+Authenticated callers can supply `Authorization: Bearer <Supabase token>`.
+Invalid inputs return 400, oversized uploads 413, quota limits 429,
+concurrent attachment processing 503, and inference failures 502/504.
+PDF rendering is isolated in a memory-limited worker with a 30-second deadline;
+model requests have a 120-second timeout and no automatic retries.
+
+### Conversation context and security
+
+`POST /api/v1/llm/stream` accepts JSON `{ "prompt": "...", "provider": "qwen",
+"history": [{ "role": "user", "content": "..." }, { "role": "assistant",
+"content": "..." }] }` and returns SSE. Attachment requests accept the same
+`history` array encoded as an optional JSON multipart field.
+
+History contains at most six complete exchanges. The latest exchanges that fit
+the conservative UTF-8 byte budget are included; old exchanges are omitted as
+whole pairs, with a notice in the UI. The current question is never silently
+truncated. User-supplied system/tool roles and unexpected fields are rejected.
+
+The browser retains an active image/PDF for follow-up questions until it is
+removed or replaced. New chat and authentication identity changes clear the
+thread. Context is per browser tab, is not persisted, and is supplied separately
+with every request; there is no server-global conversation memory.
+
+Plain chat has no tool bindings or command execution. The separate authenticated
+design-generation agent has its own allowlisted application-design tools.
+Anonymous inference retains the shared two-request-per-minute limit.
+Authenticated inference is limited to ten requests per minute per verified user,
+using separate hashed Redis quota keys, not conversation storage.
+`LLM_RATE_LIMIT_EXEMPT_EMAILS` optionally exempts configured accounts from request
+quotas only after JWT verification. This private configuration is not sent to
+the frontend or model. Request-body/query email values never grant exemptions.
+Attachment, context and timeout safety limits still apply.
+
+Blocked validation, authorization, size and rate-limit requests produce
+structured `security.request_rejected` events with request ID, registered route,
+status, reason and authentication state. Events do not contain prompts, history,
+file contents/names, query strings, tokens or SDK error details. Rejection does
+not itself establish malicious intent.
+
+The existing Alloy/Loki/Grafana pipeline captures these JSON console events.
+In Grafana Explore, use:
+
+```logql
+{namespace="lab", container="llm-service"} | json | event="security.request_rejected"
+```
+
 ### 🤖 Generate Design
 ```http
 POST /agent/generate-design

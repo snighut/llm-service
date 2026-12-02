@@ -71,7 +71,6 @@ export class SupabaseAuthGuard implements CanActivate {
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
       this.logger.error(
         `Unauthorized access attempt: Missing or invalid Authorization header`,
-        `request.url: ${request.url}`,
       );
       throw new UnauthorizedException(
         'Missing or invalid Authorization header',
@@ -90,10 +89,7 @@ export class SupabaseAuthGuard implements CanActivate {
         },
         (err, decoded) => {
           if (err) {
-            this.logger.error(
-              `Unauthorized access attempt: Invalid token`,
-              `request.url: ${request.url}`,
-            );
+            this.logger.error(`Unauthorized access attempt: Invalid token`);
             reject(new UnauthorizedException('Invalid token'));
           } else {
             // Attach user info to request for later use
