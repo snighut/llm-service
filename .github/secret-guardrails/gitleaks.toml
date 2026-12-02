@@ -1,0 +1,12 @@
+title = "Centrally managed guardrail rules"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "guardrails-inference-credential"
+description = "Generic inference credentials, independent of provider entitlement"
+regex = '''(?i)(?:inference[_-]?(?:api[_-]?)?key|inference[_-]?token)\s*[:=]\s*['"]?([A-Za-z0-9_./+~-]{20,})'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["inference"]
