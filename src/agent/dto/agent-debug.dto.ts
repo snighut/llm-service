@@ -29,9 +29,9 @@ export class AgentDebugRunSummaryDto {
 
   @ApiProperty({
     description: 'Run status',
-    enum: ['running', 'completed', 'failed'],
+    enum: ['running', 'completed', 'failed', 'cancelled'],
   })
-  status!: 'running' | 'completed' | 'failed';
+  status!: 'running' | 'completed' | 'failed' | 'cancelled';
 
   @ApiProperty({ description: 'Run start timestamp (ISO)' })
   startedAt!: string;

@@ -108,6 +108,9 @@ export class DesignResultMetadataDto {
 }
 
 export class DesignResultDto {
+  @ApiProperty({ enum: ['validated', 'draft'] })
+  status!: 'validated' | 'draft';
+
   @ApiProperty({ description: 'UUID of the created design' })
   designId!: string;
 

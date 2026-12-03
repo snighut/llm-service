@@ -10,8 +10,11 @@ import {
   Logger,
   UseGuards,
   Req,
+  Res,
+  ParseUUIDPipe,
+  UnauthorizedException,
 } from '@nestjs/common';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import {
   ApiTags,
   ApiOperation,
@@ -30,6 +33,8 @@ import {
   AgentDebugRunDetailResponseDto,
   AgentDebugRunListResponseDto,
 } from './dto/agent-debug.dto';
+import { GenerationError } from './generation.error';
+import type { GenerationStreamEvent } from './generation.types';
 
 interface JwtPayloadLike {
   sub?: unknown;
@@ -58,7 +63,7 @@ export class AgentController {
   @ApiOperation({
     summary: 'Generate system design from natural language',
     description:
-      'Uses an AI agent with tool calling to automatically create system architecture designs based on user queries. The agent can search existing templates, analyze patterns, and create production-ready designs.',
+      'Uses authenticated tool calling to save editable architecture drafts. Automatic checks do not establish production readiness.',
   })
   @ApiBody({ type: GenerateDesignDto })
   @ApiResponse({
@@ -85,7 +90,7 @@ export class AgentController {
     @Req() request: RequestWithUser,
   ): Promise<DesignResultDto> {
     try {
-      this.logger.log(`Received design generation request: ${dto.query}`);
+      this.logger.log('Received design generation request');
 
       // Validate query
       if (!dto.query || dto.query.trim().length === 0) {
@@ -127,10 +132,7 @@ export class AgentController {
       this.logger.log(`Design generated successfully: ${result.designId}`);
       return result;
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error';
-      const errorStack = error instanceof Error ? error.stack : undefined;
-      this.logger.error(`Error generating design: ${errorMessage}`, errorStack);
+      this.logger.error('Design generation request failed');
 
       // If it's already an HttpException, rethrow it
       if (error instanceof HttpException) {
@@ -138,17 +140,129 @@ export class AgentController {
       }
 
       // Otherwise, wrap in 500 error
-      const errorDetails =
-        error instanceof Error ? error.message : 'Unknown error occurred';
       throw new HttpException(
         {
           error: 'Design generation failed',
-          details: errorDetails,
+          details:
+            'Generation could not be completed. Any saved draft remains available in My designs.',
+          ...(error instanceof GenerationError && error.designId
+            ? { designId: error.designId }
+            : {}),
           statusCode: HttpStatus.INTERNAL_SERVER_ERROR,
         },
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
+  }
+
+  @Post('generate-design/stream')
+  @UseGuards(SupabaseAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Generate a review draft with progress and cancellation',
+  })
+  async streamDesign(
+    @Body() dto: GenerateDesignDto,
+    @Req() request: RequestWithUser,
+    @Res() response: Response,
+  ): Promise<void> {
+    const userId = this.extractUserId(request.user);
+    if (!dto.query?.trim()) {
+      throw new HttpException('Query cannot be empty', HttpStatus.BAD_REQUEST);
+    }
+    if (
+      (dto.history ?? []).reduce(
+        (size, message) => size + message.content.length,
+        0,
+      ) > 16000
+    ) {
+      throw new HttpException(
+        'Conversation context exceeds the supported limits',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+    const accessToken = request.headers.authorization?.slice(7);
+    const cancellation = new AbortController();
+    let finished = false;
+    let draftId: string | undefined;
+    const onDisconnect = () => {
+      if (!finished) cancellation.abort();
+    };
+    request.once('aborted', onDisconnect);
+    response.once('close', onDisconnect);
+    response.once('error', onDisconnect);
+    response.status(HttpStatus.OK);
+    response.set({
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    response.flushHeaders();
+    const send = (event: GenerationStreamEvent) => {
+      if (!response.destroyed && !response.writableEnded) {
+        response.write(
+          `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`,
+        );
+      }
+    };
+    const heartbeat = setInterval(() => {
+      if (!response.destroyed && !response.writableEnded)
+        response.write(': heartbeat\n\n');
+    }, 15_000);
+    heartbeat.unref();
+    try {
+      const result = await this.agentService.generateDesign(
+        dto,
+        accessToken,
+        userId,
+        {
+          signal: cancellation.signal,
+          onProgress: (progress) => send({ event: 'progress', data: progress }),
+          onDraft: (draft) => {
+            draftId = draft.designId;
+            send({ event: 'draft', data: draft });
+          },
+        },
+      );
+      send({ event: 'complete', data: result });
+    } catch (error) {
+      const cancelled = error instanceof GenerationError && error.cancelled;
+      const savedId =
+        error instanceof GenerationError
+          ? (error.designId ?? draftId)
+          : draftId;
+      send({
+        event: 'error',
+        data: {
+          code: cancelled ? 'generation_cancelled' : 'generation_failed',
+          message: cancelled
+            ? 'Generation cancelled. Any saved draft is available for review.'
+            : 'Generation could not be completed. Any saved draft is available for review.',
+          ...(savedId ? { designId: savedId } : {}),
+        },
+      });
+    } finally {
+      finished = true;
+      clearInterval(heartbeat);
+      request.removeListener('aborted', onDisconnect);
+      response.removeListener('close', onDisconnect);
+      response.removeListener('error', onDisconnect);
+      if (!response.destroyed && !response.writableEnded) response.end();
+    }
+  }
+
+  @Post('generate-design/runs/:runId/cancel')
+  @UseGuards(SupabaseAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  cancelDesign(
+    @Param('runId', ParseUUIDPipe) runId: string,
+    @Req() request: RequestWithUser,
+  ): { cancelled: true } {
+    return this.agentService.cancelGeneration(
+      runId,
+      this.extractUserId(request.user),
+    );
   }
 
   @Get('debug/runs')
@@ -229,16 +343,18 @@ export class AgentController {
     };
   }
 
-  private extractUserId(user?: string | JwtPayloadLike): string | undefined {
+  private extractUserId(user?: string | JwtPayloadLike): string {
     if (!user || typeof user === 'string') {
-      return undefined;
+      throw new UnauthorizedException(
+        'Authenticated user identity is required',
+      );
     }
 
     if ('sub' in user && typeof user.sub === 'string' && user.sub.length > 0) {
       return user.sub;
     }
 
-    return undefined;
+    throw new UnauthorizedException('Authenticated user identity is required');
   }
 
   /**
@@ -265,15 +381,13 @@ export class AgentController {
         ...result,
         timestamp: new Date().toISOString(),
       };
-    } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error';
-      this.logger.error(`Health check failed: ${errorMessage}`);
+    } catch {
+      this.logger.error('Agent configuration health check failed');
       throw new HttpException(
         {
           service: 'agent',
           status: 'unhealthy',
-          error: errorMessage,
+          error: 'Agent configuration is unavailable',
           timestamp: new Date().toISOString(),
         },
         HttpStatus.SERVICE_UNAVAILABLE,

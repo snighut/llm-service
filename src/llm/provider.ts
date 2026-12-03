@@ -1,8 +1,16 @@
-import { Ollama, OllamaEmbeddings } from '@langchain/ollama';
+import { ChatOllama, Ollama, OllamaEmbeddings } from '@langchain/ollama';
 import { ChatOpenAI, OpenAIEmbeddings } from '@langchain/openai';
 import { ModelTelemetry } from './model-telemetry';
 
 export type TextProvider = 'ollama' | 'openai' | 'qwen';
+
+interface ModelOptions {
+  maxTokens?: number;
+  timeout?: number;
+  maxRetries?: number;
+  temperature?: number;
+  telemetryModality?: 'text' | 'image' | 'pdf';
+}
 
 export function resolveTextProvider(provider?: string): TextProvider {
   const resolved = provider || process.env.LLM_PROVIDER || 'ollama';
@@ -22,31 +30,55 @@ export function llmProvider(): TextProvider {
   return resolveTextProvider();
 }
 
+function createOpenAIChatModel(
+  provider: 'openai' | 'qwen',
+  options: ModelOptions,
+) {
+  resolveTextProvider(provider);
+  if (provider === 'qwen' && !process.env.QWEN_BASE_URL) {
+    throw new Error('QWEN_BASE_URL is required for the Qwen chat provider');
+  }
+  const { telemetryModality, ...modelOptions } = options;
+  const isQwen = provider === 'qwen';
+  const model = isQwen
+    ? process.env.QWEN_MODEL || 'qwen3-vl-8b-instruct'
+    : process.env.OPENAI_MODEL || 'gpt-4o-mini';
+  return new ChatOpenAI({
+    model,
+    apiKey: isQwen ? process.env.QWEN_API_KEY : process.env.OPENAI_API_KEY,
+    ...(isQwen && process.env.QWEN_BASE_URL
+      ? { configuration: { baseURL: process.env.QWEN_BASE_URL } }
+      : {}),
+    streamUsage: true,
+    callbacks: [new ModelTelemetry(provider, model, telemetryModality)],
+    ...modelOptions,
+  });
+}
+
+export function createChatModel(
+  provider: TextProvider = llmProvider(),
+  options: ModelOptions = {},
+) {
+  if (provider !== 'ollama') {
+    return createOpenAIChatModel(provider, options);
+  }
+  const model = process.env.OLLAMA_MODEL || 'mistral-nemo:latest';
+  return new ChatOllama({
+    baseUrl: process.env.OLLAMA_HOST || 'http://localhost:11434',
+    model,
+    temperature: options.temperature,
+    numPredict: options.maxTokens,
+    maxRetries: options.maxRetries,
+    callbacks: [new ModelTelemetry(provider, model, options.telemetryModality)],
+  });
+}
+
 export function createTextModel(
   provider: TextProvider = llmProvider(),
-  options: {
-    maxTokens?: number;
-    timeout?: number;
-    maxRetries?: number;
-    telemetryModality?: 'text' | 'image' | 'pdf';
-  } = {},
+  options: ModelOptions = {},
 ) {
-  const { telemetryModality, ...modelOptions } = options;
-  if (provider === 'openai' || provider === 'qwen') {
-    const isQwen = provider === 'qwen';
-    const model = isQwen
-      ? process.env.QWEN_MODEL || 'qwen2.5-7b-instruct'
-      : process.env.OPENAI_MODEL || 'gpt-4o-mini';
-    return new ChatOpenAI({
-      model,
-      apiKey: isQwen ? process.env.QWEN_API_KEY : process.env.OPENAI_API_KEY,
-      ...(isQwen && process.env.QWEN_BASE_URL
-        ? { configuration: { baseURL: process.env.QWEN_BASE_URL } }
-        : {}),
-      streamUsage: true,
-      callbacks: [new ModelTelemetry(provider, model, telemetryModality)],
-      ...modelOptions,
-    });
+  if (provider !== 'ollama') {
+    return createOpenAIChatModel(provider, options);
   }
   return new Ollama({
     baseUrl: process.env.OLLAMA_HOST || 'http://localhost:11434',
@@ -55,7 +87,7 @@ export function createTextModel(
       new ModelTelemetry(
         provider,
         process.env.OLLAMA_MODEL || 'mistral-nemo:latest',
-        telemetryModality,
+        options.telemetryModality,
       ),
     ],
   });

@@ -1,0 +1,361 @@
+import { Test } from '@nestjs/testing';
+import { AgentService } from './agent.service';
+import { AgentTraceService } from './agent-trace.service';
+import { DesignToolsService } from './tools/design-tools.service';
+import { RagService } from '../llm/rag.service';
+import { blueprintSchema } from './generation.schemas';
+import type { DesignToolRuntime, GenerationProgress } from './generation.types';
+import { GenerationError } from './generation.error';
+import { createChatModel, llmProvider } from '../llm/provider';
+
+const mockModelInvoke = jest.fn<
+  Promise<{ content: string }>,
+  [string, { signal?: AbortSignal }?]
+>();
+const mockDesignerInvoke = jest.fn();
+
+jest.mock('../llm/provider', () => ({
+  createChatModel: jest.fn(() => ({ invoke: mockModelInvoke })),
+  resolveTextProvider: jest.fn((provider: string) => provider),
+  llmProvider: jest.fn(() => 'openai'),
+}));
+jest.mock('@langchain/classic/agents', () => ({
+  createToolCallingAgent: jest.fn(),
+  AgentExecutor: jest
+    .fn()
+    .mockImplementation(() => ({ invoke: mockDesignerInvoke })),
+}));
+
+const userId = 'synthetic-user';
+const designId = '45dbe659-62db-491c-b3be-b92fe25cb22b';
+const sourceId = '6b9a2c6e-ece5-4c3f-8bf6-46ce65f6a0fa';
+const blueprint = {
+  actors: ['User'],
+  functionalRequirements: ['Manage todos'],
+  nonFunctionalRequirements: [],
+  scalabilityDecisions: [],
+  entities: [],
+  apis: [],
+  asyncWorkflows: [],
+  recommendedDesignTypes: ['monolith'],
+};
+const design = {
+  id: designId,
+  name: 'Todo draft',
+  items: [{ name: 'Todo API', type: 'microservice' }],
+  connections: [],
+};
+const draft = {
+  designId,
+  name: design.name,
+  componentsCount: 1,
+  connectionsCount: 0,
+};
+const validation = {
+  score: 90,
+  passed: true,
+  missingRequirements: [],
+  gaps: [],
+  recommendations: [],
+};
+
+describe('design generation orchestration', () => {
+  let service: AgentService;
+  let trace: AgentTraceService;
+  let toolRuntime: DesignToolRuntime;
+  const tools = {
+    getAllTools: jest.fn((_token, _mode, runtime: DesignToolRuntime) => {
+      toolRuntime = runtime;
+      return [];
+    }),
+    fetchDesignById: jest.fn(),
+    attachDesignContext: jest.fn<
+      Promise<void>,
+      [string, string, Record<string, unknown>, DesignToolRuntime?]
+    >(),
+  };
+  const rag = { getRelevantDocuments: jest.fn() };
+
+  beforeEach(async () => {
+    jest.clearAllMocks();
+    delete process.env.DESIGN_LLM_PROVIDER;
+    mockModelInvoke
+      .mockReset()
+      .mockResolvedValue({ content: JSON.stringify(blueprint) });
+    tools.fetchDesignById.mockResolvedValue(design);
+    tools.attachDesignContext.mockResolvedValue(undefined);
+    mockDesignerInvoke.mockReset().mockImplementation(() => {
+      toolRuntime.onMutation?.({
+        ...draft,
+        operation: toolRuntime.targetDesignId ? 'update' : 'create',
+      });
+      return Promise.resolve({
+        output: 'A model-supplied ID is not authoritative',
+        intermediateSteps: [],
+      });
+    });
+    const module = await Test.createTestingModule({
+      providers: [
+        AgentService,
+        AgentTraceService,
+        { provide: DesignToolsService, useValue: tools },
+        { provide: RagService, useValue: rag },
+      ],
+    }).compile();
+    service = module.get(AgentService);
+    trace = module.get(AgentTraceService);
+    service['validateDesignAgainstRequirements'] = jest
+      .fn()
+      .mockResolvedValue(validation);
+  });
+
+  it.each([
+    [90, false, 'draft'],
+    [84, true, 'draft'],
+    [90, true, 'validated'],
+  ])(
+    'requires both passing checks and the score threshold (%s, %s)',
+    async (score, passed, status) => {
+      service['validateDesignAgainstRequirements'] = jest
+        .fn()
+        .mockResolvedValue({ ...validation, score, passed });
+      const result = await service.generateDesign(
+        { query: 'Design a todo app', options: { maxRefinementCycles: 0 } },
+        'synthetic-nonworking-token',
+        userId,
+      );
+      expect(result.status).toBe(status);
+      expect(result.metadata.thresholdMet).toBe(status === 'validated');
+      expect(createChatModel).toHaveBeenLastCalledWith(
+        'qwen',
+        expect.objectContaining({ maxRetries: 0 }),
+      );
+      expect(rag.getRelevantDocuments).not.toHaveBeenCalled();
+      expect(llmProvider).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not present skipped validation as a passing score', async () => {
+    const result = await service.generateDesign(
+      { query: 'Design a todo app', options: { enableValidationLoop: false } },
+      'synthetic-nonworking-token',
+      userId,
+    );
+    expect(result).toMatchObject({
+      status: 'draft',
+      validationDetails: { score: 0, passed: false },
+    });
+    expect(service['validateDesignAgainstRequirements']).not.toHaveBeenCalled();
+  });
+
+  it('validates the persisted graph and derives component types from stored canvas data', async () => {
+    const saved = {
+      ...design,
+      items: [{ name: 'Stored database', uidata: { type: 'database' } }],
+    };
+    tools.fetchDesignById.mockResolvedValue(saved);
+    service['validateDesignAgainstRequirements'] = jest.fn(
+      (
+        _query: string,
+        _blueprint: unknown,
+        actual: Record<string, unknown>,
+      ) => {
+        expect(actual).toEqual(saved);
+        return Promise.resolve(validation);
+      },
+    );
+    mockDesignerInvoke.mockImplementationOnce(() => {
+      toolRuntime.onMutation?.({ ...draft, operation: 'create' });
+      return Promise.resolve({
+        output: 'Created',
+        intermediateSteps: [
+          {
+            action: {
+              tool: 'create_system_design',
+              toolInput: {
+                name: 'Model proposal',
+                items: [{ name: 'Unsaved component', type: 'database' }],
+              },
+            },
+            observation: JSON.stringify({ success: true, designId }),
+          },
+        ],
+      });
+    });
+    const result = await service.generateDesign(
+      {
+        query: 'Create a todo architecture',
+        options: { maxRefinementCycles: 0 },
+      },
+      'synthetic-nonworking-token',
+      userId,
+    );
+    expect(result.metadata.databaseNames).toEqual(['Stored database']);
+    expect(result.metadata.componentsCount).toBe(1);
+  });
+
+  it('uses conversation and source requirements but updates only the newly confirmed draft', async () => {
+    const source = { ...design, id: sourceId, name: 'Original architecture' };
+    tools.fetchDesignById
+      .mockResolvedValueOnce(source)
+      .mockResolvedValue(design);
+    const result = await service.generateDesign(
+      {
+        query: 'Add an audit trail',
+        history: [
+          {
+            role: 'user',
+            content: 'Keep PostgreSQL and support offline clients',
+          },
+        ],
+        designId: sourceId,
+        options: { maxRefinementCycles: 0 },
+      },
+      'synthetic-nonworking-token',
+      userId,
+    );
+    expect(mockModelInvoke.mock.calls[0][0]).toContain(
+      'support offline clients',
+    );
+    expect(mockModelInvoke.mock.calls[0][0]).toContain('Original architecture');
+    expect(result.designId).toBe(designId);
+    expect(toolRuntime.targetDesignId).toBe(designId);
+    expect(tools.attachDesignContext.mock.calls[0][1]).toBe(designId);
+    expect(tools.attachDesignContext.mock.calls[0][2]).toMatchObject({
+      generation: { sourceDesignId: sourceId },
+    });
+    expect(tools.attachDesignContext.mock.calls[0][3]).toMatchObject({
+      targetDesignId: designId,
+    });
+  });
+
+  it('rejects excessive history and forged mutation IDs without fetching them', async () => {
+    await expect(
+      service.generateDesign(
+        {
+          query: 'Generate it',
+          history: Array.from({ length: 5 }, () => ({
+            role: 'user',
+            content: 'x'.repeat(4000),
+          })),
+        },
+        'synthetic-nonworking-token',
+        userId,
+      ),
+    ).rejects.toThrow('Conversation context');
+    expect(mockModelInvoke).not.toHaveBeenCalled();
+    mockDesignerInvoke.mockResolvedValueOnce({
+      output: `Design created with ID: ${sourceId}`,
+      intermediateSteps: [],
+    });
+    await expect(
+      service.generateDesign(
+        { query: 'Generate it' },
+        'synthetic-nonworking-token',
+        userId,
+      ),
+    ).rejects.toBeInstanceOf(GenerationError);
+    expect(tools.fetchDesignById).not.toHaveBeenCalled();
+  });
+
+  it('fails explicitly after bounded JSON repair instead of silently substituting an architecture', async () => {
+    mockModelInvoke.mockResolvedValue({ content: '{"actors": 42}' });
+    await expect(
+      service['invokeJsonPrompt']('Synthetic planning prompt', blueprintSchema),
+    ).rejects.toThrow('invalid structured output');
+    expect(mockModelInvoke).toHaveBeenCalledTimes(2);
+    expect(mockDesignerInvoke).not.toHaveBeenCalled();
+  });
+
+  it('does not turn a model validation failure into a pass merely because deterministic checks are clear', () => {
+    service['evaluateDesignSemantics'] = jest.fn().mockReturnValue({
+      missingRequirements: [],
+      gaps: [],
+      recommendations: [],
+      penalty: 0,
+      criticalIssueCount: 0,
+    });
+    const report = service['applyDeterministicSemanticValidation'](
+      'Design a todo app',
+      blueprint,
+      design,
+      {
+        explicitQuestions: [],
+        domainSignals: [],
+        mustHaveCapabilities: [],
+        riskHotspots: [],
+        ragInsights: [],
+        expectations: [],
+      },
+      { ...validation, passed: false },
+    );
+    expect(report.passed).toBe(false);
+  });
+
+  it('waits for a critical commit on cancellation and retains its draft identity', async () => {
+    let releaseWrite!: () => void;
+    let notifyStarted!: () => void;
+    let runId = '';
+    const started = new Promise<void>((resolve) => {
+      notifyStarted = resolve;
+    });
+    const committed = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    const onDraft = jest.fn();
+    mockDesignerInvoke.mockImplementationOnce(() => {
+      const criticalWrite = committed.then(() => {
+        toolRuntime.onMutation?.({ ...draft, operation: 'create' });
+      });
+      toolRuntime.trackWrite?.(criticalWrite);
+      notifyStarted();
+      return new Promise((_resolve, reject) => {
+        toolRuntime.signal?.addEventListener(
+          'abort',
+          () => reject(new Error('synthetic abort')),
+          { once: true },
+        );
+      });
+    });
+    const generation = service.generateDesign(
+      { query: 'Create a todo architecture' },
+      'synthetic-nonworking-token',
+      userId,
+      {
+        onDraft,
+        onProgress: (event: GenerationProgress) => {
+          runId = event.runId ?? '';
+        },
+      },
+    );
+    const rejected = expect(generation).rejects.toMatchObject({
+      cancelled: true,
+      designId,
+    });
+    await started;
+    expect(() => service.cancelGeneration(runId, 'different-user')).toThrow(
+      'not found',
+    );
+    expect(toolRuntime.signal?.aborted).toBe(false);
+    expect(service.cancelGeneration(runId, userId)).toEqual({
+      cancelled: true,
+    });
+    releaseWrite();
+    await rejected;
+    expect(onDraft).toHaveBeenCalledWith(draft);
+    expect(tools.attachDesignContext.mock.calls[0][1]).toBe(designId);
+    expect(tools.attachDesignContext.mock.calls[0][2]).toMatchObject({
+      generation: { status: 'cancelled' },
+    });
+    expect(tools.attachDesignContext.mock.calls[0][3]).toMatchObject({
+      signal: undefined,
+      targetDesignId: designId,
+    });
+    expect(trace.getRun(runId, userId)).toMatchObject({
+      status: 'cancelled',
+      error: 'Generation cancelled',
+      result: { designId },
+    });
+    expect(() => service.cancelGeneration(runId, userId)).toThrow('not found');
+  });
+});

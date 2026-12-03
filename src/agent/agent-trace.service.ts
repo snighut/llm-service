@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 
-export type AgentRunStatus = 'running' | 'completed' | 'failed';
+export type AgentRunStatus = 'running' | 'completed' | 'failed' | 'cancelled';
 
 export interface AgentRunStage {
   timestamp: string;
@@ -117,16 +117,21 @@ export class AgentTraceService {
     run.result = result;
   }
 
-  failRun(runId: string, error: string): void {
+  failRun(
+    runId: string,
+    error: string,
+    result?: { designId?: string; cancelled?: boolean },
+  ): void {
     const run = this.find(runId);
     if (!run) {
       return;
     }
 
-    run.status = 'failed';
+    run.status = result?.cancelled ? 'cancelled' : 'failed';
     run.endedAt = new Date().toISOString();
     run.durationMs = this.computeDuration(run.startedAt, run.endedAt);
     run.error = error;
+    if (result?.designId) run.result = { designId: result.designId };
   }
 
   listRuns(
