@@ -80,6 +80,7 @@ const compactFixture = {
     type,
     context: {
       purpose: 'Handle the assigned responsibility',
+      mechanisms: ['Route requests to the assigned downstream component'],
       limitations: 'Requires capacity planning',
       alternatives: 'Managed equivalent',
       scalingPlan: 'Scale the relevant workload independently',
@@ -266,6 +267,13 @@ describe('generation runtime', () => {
                 context: { ...item.context, purpose: 'x'.repeat(121) },
               },
         ),
+      },
+      {
+        ...compactFixture,
+        items: compactFixture.items.map((item) => ({
+          ...item,
+          context: { ...item.context, mechanisms: [] },
+        })),
       },
     ]) {
       await expect(tool.invoke(input)).rejects.toThrow('schema');

@@ -77,6 +77,7 @@ test('real designer executor uses one mutation call and propagates failed writes
       name: 'Synthetic API', type: 'microservice',
       context: {
         purpose: 'Handle synthetic requests', limitations: 'Single replica',
+        mechanisms: ['Authorize requests before processing'],
         alternatives: 'Managed function', scalingPlan: 'Add replicas behind ingress',
       },
     }],
@@ -139,6 +140,7 @@ test('real designer executor uses one mutation call and propagates failed writes
       const tools = new DesignToolsService({
         post(_url, payload) {
           writes += 1;
+          assert.deepEqual(payload.items[0].context.mechanisms, graph.items[0].context.mechanisms);
           if (failedWrite) throw Error('Synthetic private transport detail');
           return of({ data: {
             ...payload,

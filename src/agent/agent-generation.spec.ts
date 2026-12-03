@@ -300,6 +300,20 @@ describe('design generation orchestration', () => {
   });
 
   it('refines the graph against the original blueprint without another planner call', async () => {
+    tools.fetchDesignById.mockResolvedValue({
+      ...design,
+      items: [
+        {
+          ...design.items[0],
+          context: {
+            purpose: 'SAVED_DRAFT_ARCHITECTURE_EVIDENCE',
+            mechanisms: ['Write audit outbox in the same transaction'],
+          },
+          uidata: { canvas: 'PRIVATE_REFINEMENT_CANVAS_CANARY' },
+        },
+      ],
+      context: { ownerId: 'PRIVATE_REFINEMENT_OWNER_CANARY' },
+    });
     mockModelInvoke
       .mockResolvedValueOnce({ content: JSON.stringify(blueprint) })
       .mockResolvedValueOnce({
@@ -326,6 +340,14 @@ describe('design generation orchestration', () => {
     expect(mockDesignerInvoke).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(mockDesignerInvoke.mock.calls[1])).toContain(
       'Persist audit events reliably',
+    );
+    const refinementInput = JSON.stringify(mockDesignerInvoke.mock.calls[1]);
+    expect(refinementInput).toContain('SAVED_DRAFT_ARCHITECTURE_EVIDENCE');
+    expect(refinementInput).toContain('Audit delivery is incomplete');
+    expect(refinementInput).toContain('Write audit outbox');
+    expect(refinementInput).not.toContain('PRIVATE_REFINEMENT_');
+    expect(JSON.stringify(mockDesignerInvoke.mock.calls[0])).not.toContain(
+      'SAVED_DRAFT_ARCHITECTURE_EVIDENCE',
     );
     expect(tools.attachDesignContext.mock.calls[0][2]).toMatchObject({
       architectureBlueprint: blueprint,
