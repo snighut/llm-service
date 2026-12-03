@@ -47,6 +47,19 @@ export function generationGraphSchema(maxComponents: number) {
               context: z
                 .object({
                   purpose: clause,
+                  mechanisms: z
+                    .array(
+                      z
+                        .string()
+                        .trim()
+                        .min(1)
+                        .max(160)
+                        .describe(
+                          'Concrete algorithm, data key, correctness rule or failure behavior implemented by this component',
+                        ),
+                    )
+                    .min(1)
+                    .max(2),
                   limitations: clause.max(80),
                   alternatives: clause.max(80),
                   scalingPlan: clause,
