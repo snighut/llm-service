@@ -183,6 +183,155 @@ describe('design generation orchestration', () => {
     expect(prompt).not.toContain('PRIVATE_');
   });
 
+  it('preserves async triggers, consumers, outcomes and data keys in the designer brief', () => {
+    const planned = {
+      ...blueprint,
+      entities: [
+        {
+          name: 'Post',
+          purpose: 'Durable posts',
+          keyFields: ['authorId', 'createdAt'],
+        },
+      ],
+      asyncWorkflows: [
+        {
+          name: 'Feed delivery',
+          trigger: 'Post committed',
+          queueOrStream: 'Event stream',
+          consumers: ['Fanout Workers'],
+          outcome: 'Update bounded follower timelines',
+        },
+      ],
+    };
+    const summary = service['buildPlanningSummary'](
+      planned,
+      service['buildContextDossier']('Design a microblog', ''),
+    );
+    for (const evidence of [
+      'authorId',
+      'createdAt',
+      'Post committed',
+      'Fanout Workers',
+      'Update bounded follower timelines',
+    ]) {
+      expect(summary).toContain(evidence);
+    }
+  });
+
+  it('rejects a social-feed design missing core read and fanout mechanisms despite a perfect model score', () => {
+    const query = 'Design a microblog';
+    const report = service['applyDeterministicSemanticValidation'](
+      query,
+      blueprint,
+      design,
+      service['buildContextDossier'](query, ''),
+      { ...validation, score: 100 },
+    );
+    expect(report.passed).toBe(false);
+    expect(report.missingRequirements).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('Home-timeline assembly'),
+        expect.stringContaining('Bounded timeline fanout'),
+        expect.stringContaining('Stable cursor pagination'),
+      ]),
+    );
+  });
+
+  it('accepts a justified synchronous pull-only microblog without requiring async infrastructure', () => {
+    const query = 'Design a small microblog prototype';
+    const context = (purpose: string) => ({
+      purpose,
+      limitations: 'Small single-region workload',
+      alternatives: 'Materialized feeds when traffic grows',
+      scalingPlan: 'Index author and follower lookups',
+    });
+    const graph = {
+      items: [
+        {
+          name: 'Client',
+          type: 'web-app',
+          context: context('Publish and read posts'),
+        },
+        {
+          name: 'Gateway',
+          type: 'api-gateway',
+          context: context('Authenticate requests'),
+        },
+        {
+          name: 'Feed API',
+          type: 'microservice',
+          context: context(
+            'Publish posts; follow users; read home timeline using pull-only queries and cursor pagination',
+          ),
+        },
+        {
+          name: 'Post Database',
+          type: 'database',
+          context: context('Persist posts and following edges transactionally'),
+        },
+      ],
+      connections: [
+        { from: 'Client', to: 'Gateway', label: 'API requests' },
+        { from: 'Gateway', to: 'Feed API', label: 'Authorized requests' },
+        {
+          from: 'Feed API',
+          to: 'Post Database',
+          label: 'Publish posts; read timeline; follow users by cursor',
+        },
+      ],
+    };
+    const report = service['applyDeterministicSemanticValidation'](
+      query,
+      {
+        ...blueprint,
+        functionalRequirements: [
+          'Publish posts',
+          'Follow users',
+          'Read timeline',
+        ],
+      },
+      graph,
+      service['buildContextDossier'](query, ''),
+      { ...validation, score: 100 },
+    );
+    expect(report.missingRequirements).toEqual([]);
+    expect(report.gaps).toEqual([]);
+    expect(report.passed).toBe(true);
+  });
+
+  it('refines the graph against the original blueprint without another planner call', async () => {
+    mockModelInvoke
+      .mockResolvedValueOnce({ content: JSON.stringify(blueprint) })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({
+          directives: ['Persist audit events reliably'],
+        }),
+      });
+    service['validateDesignAgainstRequirements'] = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ...validation,
+        score: 60,
+        passed: false,
+        gaps: ['Audit delivery is incomplete'],
+      })
+      .mockResolvedValueOnce(validation);
+    const result = await service.generateDesign(
+      { query: 'Design a todo app' },
+      'synthetic-nonworking-token',
+      userId,
+    );
+    expect(result.status).toBe('validated');
+    expect(mockModelInvoke).toHaveBeenCalledTimes(2);
+    expect(mockDesignerInvoke).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(mockDesignerInvoke.mock.calls[1])).toContain(
+      'Persist audit events reliably',
+    );
+    expect(tools.attachDesignContext.mock.calls[0][2]).toMatchObject({
+      architectureBlueprint: blueprint,
+    });
+  });
+
   it('repairs invalid planner fields using the prior response and targeted schema issues', async () => {
     const invalidBlueprint = { ...blueprint, actors: [] };
     mockModelInvoke.mockResolvedValueOnce({

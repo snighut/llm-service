@@ -190,6 +190,10 @@ Use supported visual component types from the tool schema. For an unsupported co
 Include concise context on each component: purpose, limitations, alternatives, scalingPlan. Explain tradeoffs and assumptions, not hidden reasoning.
 Keep each context field to one short clause. Do not repeat the architecture brief or include full API/JSON schemas in component metadata.
 Use short component names (at most four words) and concise labels. Express each context value in at most 12 words.
+Available visual types are NOT a component checklist. Derive components from the core read/write/event flows, not from the icon menu.
+Prefer one client node unless separate client flows matter. Keep rate limiting and upload signing in the responsible gateway/service unless separation is justified.
+Show durable business writes before publishing their events, and explicit broker-to-worker consumption. A CDN serves stored assets; it is not an application-event consumer.
+Use workload-specific scaling mechanisms. Do not assign server autoscaling groups to clients or managed object storage, or invent storage consistency guarantees.
 Connections must reference exact component names and have short, directional labels.
 When present, ingress flows from client through load balancing/gateway to services, not directly to databases.
 Describe persistence, cache access and asynchronous workflows accurately, only where required.
@@ -430,7 +434,7 @@ Never describe a draft as production-ready. Never include credentials, authentic
       });
 
       progress({ phase: 'planning' });
-      let blueprint = await this.generateBlueprint(
+      const blueprint = await this.generateBlueprint(
         requestBrief,
         ragContext,
         contextDossier,
@@ -628,25 +632,6 @@ Never describe a draft as production-ready. Never include credentials, authentic
         this.traceService.appendStage(traceRunId, 'refinement_generated', {
           attempt,
           directivesCount: refinementDirectives.length,
-        });
-
-        blueprint = await this.applyRefinementToBlueprint(
-          requestBrief,
-          blueprint,
-          refinementDirectives,
-          contextDossier,
-          { signal },
-        );
-        contextDossier = this.buildBlueprintContextDossier(
-          dto.query,
-          blueprint,
-          ragContext,
-        );
-
-        this.traceService.appendStage(traceRunId, 'blueprint_refined', {
-          attempt,
-          actors: blueprint.actors.length,
-          functionalRequirements: blueprint.functionalRequirements.length,
         });
       }
 
@@ -870,6 +855,7 @@ Return JSON with this exact shape:
 Rules:
 - Be concise and avoid repeating details across sections. Omit optional API request/response objects unless needed by the user.
 - Prefer a focused set of core requirements and mechanisms over an exhaustive product feature inventory.
+- recommendedDesignTypes means a few architectural patterns (such as layered or event-driven), NOT a list of visual component types to instantiate.
 - Include actors/roles across users + internal services.
 - Include concrete functional requirements.
 - Ground workload and non-functional requirements in the request; do not invent million-user scale.
@@ -916,7 +902,10 @@ Rules:
     );
     lines.push(
       `Entities:\n- ${blueprint.entities
-        .map((entity) => `${entity.name}: ${entity.purpose}`)
+        .map(
+          (entity) =>
+            `${entity.name}: ${entity.purpose}; fields: ${entity.keyFields.join(', ')}`,
+        )
         .join('\n- ')}`,
     );
     lines.push(
@@ -926,7 +915,10 @@ Rules:
     );
     lines.push(
       `Async workflows:\n- ${blueprint.asyncWorkflows
-        .map((workflow) => `${workflow.name} via ${workflow.queueOrStream}`)
+        .map(
+          (workflow) =>
+            `${workflow.name}: ${workflow.trigger} -> ${workflow.queueOrStream} -> ${workflow.consumers.join(', ')} -> ${workflow.outcome}`,
+        )
         .join('\n- ')}`,
     );
     lines.push(
@@ -959,40 +951,6 @@ Prioritize fixing missingRequirements and gaps first.`;
 
     return (await this.invokeJsonPrompt(prompt, refinementSchema, runtime))
       .directives;
-  }
-
-  private async applyRefinementToBlueprint(
-    query: string,
-    currentBlueprint: ArchitectBlueprint,
-    directives: string[],
-    contextDossier: ArchitectureContextDossier,
-    runtime: GenerationRuntime = {},
-  ): Promise<ArchitectBlueprint> {
-    if (!directives.length) {
-      return currentBlueprint;
-    }
-
-    const prompt = `You are a PlannerAgent refining an architecture blueprint.
-Return STRICT JSON only with EXACT blueprint schema.
-
-User request: ${query}
-Current blueprint:
-${JSON.stringify(currentBlueprint)}
-
-Refiner directives:
-- ${directives.join('\n- ')}
-
-Context dossier:
-${JSON.stringify(contextDossier)}
-
-Rules:
-- Preserve valid existing blueprint details.
-- Update actors/requirements/entities/apis/asyncWorkflows/recommendedDesignTypes to address directives.
-- Ensure refined blueprint preserves coverage for context dossier expectations and explicit questions.
-- Keep output proportional to the requested workload and maintain consistency.
-`;
-
-    return this.invokeJsonPrompt(prompt, blueprintSchema, runtime);
   }
 
   private async validateDesignAgainstRequirements(
@@ -1035,6 +993,8 @@ Rules:
 - Mark missing requirements not covered by components, connections, or contexts.
 - Verify if generated items include purpose/limitations/alternatives/scaling context.
 - Verify read-heavy/write-heavy DB choices, async workflows, and scale strategies where relevant.
+- Verify complete directed paths for core writes, reads, and event consumers, not merely the presence of component names.
+- Flag nonsensical flows or technology claims (such as a CDN consuming business events or clients using server autoscaling).
 `;
 
     const llmValidation = await this.invokeJsonPrompt(
@@ -2031,9 +1991,9 @@ Rules:
       }
     }
 
-    if (hasQueryHint(/(analytics|logs|log|tracking)/)) {
+    if (hasQueryHint(/\b(analytics|logging|logs?|tracking)\b/)) {
       const hasAnalyticsPipeline = hasInCorpus(
-        /(analytics|log|event stream|queue|pipeline|warehouse|batch)/,
+        /(\banalytics\b|\blogs?\b|\blogging\b|event stream|queue|pipeline|warehouse|batch)/,
       );
 
       if (!hasAnalyticsPipeline) {
@@ -2390,6 +2350,83 @@ Rules:
         registerExpectation(expectation);
       });
     };
+
+    addSignal(
+      /(twitter|instagram|microblog|social.?network|news.?feed|home.?timeline|follower.?feed)/,
+      'Follower-based social feed',
+      [
+        'high-degree fanout amplification',
+        'stale derived timelines',
+        'duplicate event delivery',
+      ],
+      [
+        {
+          requirement: 'Follow/unfollow relationships and social-graph lookups',
+          evidencePatterns: ['follow', 'social graph', 'social-graph'],
+          recommendation:
+            'Represent follow/unfollow data and both following lookup and follower enumeration for feed delivery.',
+          critical: true,
+        },
+        {
+          requirement: 'Home-timeline assembly and post hydration',
+          evidencePatterns: ['timeline', 'home feed', 'feed assembly'],
+          recommendation:
+            'Show a home-timeline read path from bounded feed IDs to authoritative posts with visibility checks.',
+          critical: true,
+        },
+        {
+          requirement:
+            'Bounded timeline fanout with an explicit scale tradeoff',
+          evidencePatterns: [
+            'hybrid fanout',
+            'hybrid fan-out',
+            'celebrity',
+            'high-follower',
+            'pull-on-read',
+            'pull on read',
+            'pull-only',
+            'fanout on read',
+            'fan-out on read',
+          ],
+          recommendation:
+            'Choose pull-only for small workloads or hybrid push/pull for high-follower authors; explain the tradeoff and represent any async producer/consumer path explicitly.',
+          critical: true,
+        },
+        {
+          requirement: 'Stable cursor pagination for timelines',
+          evidencePatterns: ['cursor', 'keyset', 'since_id', 'max_id'],
+          recommendation:
+            'Document stable cursor ordering such as (createdAt, postId) and bound each timeline page.',
+          critical: true,
+        },
+        ...(/\b(async|asynchronous|events?|queues?|streams?|workers?)\b/.test(
+          text,
+        )
+          ? [
+              {
+                requirement: 'Durable publication of post events',
+                evidencePatterns: [
+                  'outbox',
+                  'change data capture',
+                  'cdc',
+                  'event sourcing',
+                  'transactional publish',
+                ],
+                recommendation:
+                  'Avoid a lossy database-plus-broker dual write; describe a transactional outbox, CDC or an equivalent durable event source.',
+                critical: true,
+              },
+              {
+                requirement: 'Idempotent derived-feed maintenance',
+                evidencePatterns: ['idempotent', 'idempotency', 'dedup'],
+                recommendation:
+                  'Make fanout consumers idempotent and describe retries/DLQ plus deletion or unfollow invalidation of derived feeds.',
+                critical: true,
+              },
+            ]
+          : []),
+      ],
+    );
 
     addSignal(
       /(url short|shortener|short id|short code|redirect)/,
