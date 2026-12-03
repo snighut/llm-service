@@ -237,67 +237,82 @@ describe('design generation orchestration', () => {
     );
   });
 
-  it('accepts a justified synchronous pull-only microblog without requiring async infrastructure', () => {
-    const query = 'Design a small microblog prototype';
-    const context = (purpose: string) => ({
-      purpose,
-      limitations: 'Small single-region workload',
-      alternatives: 'Materialized feeds when traffic grows',
-      scalingPlan: 'Index author and follower lookups',
-    });
-    const graph = {
-      items: [
-        {
-          name: 'Client',
-          type: 'web-app',
-          context: context('Publish and read posts'),
-        },
-        {
-          name: 'Gateway',
-          type: 'api-gateway',
-          context: context('Authenticate requests'),
-        },
-        {
-          name: 'Feed API',
-          type: 'microservice',
-          context: context(
-            'Publish posts; follow users; read home timeline using pull-only queries and cursor pagination',
-          ),
-        },
-        {
-          name: 'Post Database',
-          type: 'database',
-          context: context('Persist posts and following edges transactionally'),
-        },
-      ],
-      connections: [
-        { from: 'Client', to: 'Gateway', label: 'API requests' },
-        { from: 'Gateway', to: 'Feed API', label: 'Authorized requests' },
-        {
-          from: 'Feed API',
-          to: 'Post Database',
-          label: 'Publish posts; read timeline; follow users by cursor',
-        },
-      ],
-    };
-    const report = service['applyDeterministicSemanticValidation'](
-      query,
-      {
-        ...blueprint,
-        functionalRequirements: [
-          'Publish posts',
-          'Follow users',
-          'Read timeline',
+  it.each(['purpose', 'mechanisms'])(
+    'reads %s evidence for a justified synchronous pull-only microblog',
+    (evidenceLocation) => {
+      const query = 'Design a small microblog prototype';
+      const context = (purpose: string) => ({
+        purpose,
+        limitations: 'Small single-region workload',
+        alternatives: 'Materialized feeds when traffic grows',
+        scalingPlan: 'Index author and follower lookups',
+      });
+      const graph = {
+        items: [
+          {
+            name: 'Client',
+            type: 'web-app',
+            context: context('Publish and read posts'),
+          },
+          {
+            name: 'Gateway',
+            type: 'api-gateway',
+            context: context('Authenticate requests'),
+          },
+          {
+            name: 'Feed API',
+            type: 'microservice',
+            context: {
+              ...context('Publish posts; follow users; read home timeline'),
+              ...(evidenceLocation === 'purpose'
+                ? {
+                    purpose:
+                      'Publish posts; follow users; read home timeline using pull-only queries and cursor pagination',
+                  }
+                : {
+                    mechanisms: [
+                      'Use pull-only timeline queries and stable (createdAt, postId) cursor pagination',
+                    ],
+                  }),
+            },
+          },
+          {
+            name: 'Post Database',
+            type: 'database',
+            context: context(
+              'Persist posts and following edges transactionally',
+            ),
+          },
         ],
-      },
-      graph,
-      service['buildContextDossier'](query, ''),
-      { ...validation, score: 100 },
-    );
-    expect(report.missingRequirements).toEqual([]);
-    expect(report.gaps).toEqual([]);
-    expect(report.passed).toBe(true);
-  });
+        connections: [
+          { from: 'Client', to: 'Gateway', label: 'API requests' },
+          { from: 'Gateway', to: 'Feed API', label: 'Authorized requests' },
+          {
+            from: 'Feed API',
+            to: 'Post Database',
+            label: 'Publish posts; read timeline; follow users by cursor',
+          },
+        ],
+      };
+      const report = service['applyDeterministicSemanticValidation'](
+        query,
+        {
+          ...blueprint,
+          functionalRequirements: [
+            'Publish posts',
+            'Follow users',
+            'Read timeline',
+          ],
+        },
+        graph,
+        service['buildContextDossier'](query, ''),
+        { ...validation, score: 100 },
+      );
+      expect(report.missingRequirements).toEqual([]);
+      expect(report.gaps).toEqual([]);
+      expect(report.passed).toBe(true);
+    },
+  );
 
   it('refines the graph against the original blueprint without another planner call', async () => {
     tools.fetchDesignById.mockResolvedValue({
