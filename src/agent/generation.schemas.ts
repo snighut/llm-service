@@ -31,6 +31,20 @@ export const designComponentTypeSchema = z.enum([
   'other',
 ]);
 
+export const generationMechanismsSchema = z
+  .array(
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(160)
+      .describe(
+        'Concrete algorithm, data key, correctness rule or failure behavior implemented by this component',
+      ),
+  )
+  .min(1)
+  .max(2);
+
 export function generationGraphSchema(maxComponents: number) {
   const name = z.string().trim().min(1).max(64);
   const clause = z.string().trim().min(1).max(120);
@@ -47,19 +61,7 @@ export function generationGraphSchema(maxComponents: number) {
               context: z
                 .object({
                   purpose: clause,
-                  mechanisms: z
-                    .array(
-                      z
-                        .string()
-                        .trim()
-                        .min(1)
-                        .max(160)
-                        .describe(
-                          'Concrete algorithm, data key, correctness rule or failure behavior implemented by this component',
-                        ),
-                    )
-                    .min(1)
-                    .max(2),
+                  mechanisms: generationMechanismsSchema,
                   limitations: clause.max(80),
                   alternatives: clause.max(80),
                   scalingPlan: clause,
