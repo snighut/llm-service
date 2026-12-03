@@ -292,10 +292,9 @@ describe('generation runtime', () => {
       undefined,
       { targetDesignId: ID },
     );
-    expect(
-      result(await tool.invoke({ ...fixture, designId: 'other-design' }))
-        .success,
-    ).toBe(false);
+    await expect(
+      tool.invoke({ ...fixture, designId: 'other-design' }),
+    ).rejects.toThrow('Failed to update design');
     expect(http.get).toHaveBeenCalledTimes(1);
     expect(http.put).not.toHaveBeenCalled();
     abort.abort();
@@ -317,14 +316,18 @@ describe('generation runtime', () => {
       undefined,
       runtime,
     );
-    const failure = (await tool.invoke(fixture)) as string;
-    expect(result(failure).success).toBe(false);
-    expect(failure).not.toContain('synthetic-sensitive');
+    await expect(tool.invoke(fixture)).rejects.toThrow(
+      /^Failed to create design$/,
+    );
     expect(onMutation).not.toHaveBeenCalled();
-    await tool.invoke({ name: 'Empty', items: [] });
+    await expect(tool.invoke({ name: 'Empty', items: [] })).rejects.toThrow(
+      'Failed to create design',
+    );
     expect(http.post).toHaveBeenCalledTimes(1);
     http.post.mockReturnValue(of({ data: null }));
-    expect(result(await tool.invoke(fixture)).success).toBe(false);
+    await expect(tool.invoke(fixture)).rejects.toThrow(
+      'Failed to create design',
+    );
     expect(onMutation).not.toHaveBeenCalled();
   });
 
@@ -352,15 +355,17 @@ describe('generation runtime', () => {
       undefined,
       { maxComponents: 5 },
     );
-    expect(result(await create.invoke(fixture)).success).toBe(false);
+    await expect(create.invoke(fixture)).rejects.toThrow(
+      'Failed to create design',
+    );
     const update = service.getUpdateSystemDesignTool(
       'synthetic-token',
       undefined,
       runtime,
     );
-    expect(
-      result(await update.invoke({ ...fixture, designId: ID })).success,
-    ).toBe(false);
+    await expect(update.invoke({ ...fixture, designId: ID })).rejects.toThrow(
+      'Failed to update design',
+    );
     expect(http.post).not.toHaveBeenCalled();
     expect(http.put).not.toHaveBeenCalled();
     expect(http.get).not.toHaveBeenCalled();
@@ -408,10 +413,11 @@ describe('generation runtime', () => {
       status: 'validated',
     });
     http.put.mockReturnValue(of({ data: null }));
-    const failure: unknown = await service
-      .getUpdateSystemDesignTool('synthetic-token', undefined, runtime)
-      .invoke({ ...fixture, designId: ID });
-    expect(result(failure).success).toBe(false);
+    await expect(
+      service
+        .getUpdateSystemDesignTool('synthetic-token', undefined, runtime)
+        .invoke({ ...fixture, designId: ID }),
+    ).rejects.toThrow('Failed to update design');
     expect(onMutation).toHaveBeenCalledTimes(2);
   });
 });

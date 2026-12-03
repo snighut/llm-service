@@ -176,10 +176,12 @@ Keep the architecture proportional to the requested workload. Do not invent traf
 Use precise, unique component names. Every non-legend component must participate in a meaningful connection.
 Use supported visual component types from the tool schema. For an unsupported component, use text-box and explain its intended role in context.
 Include concise context on each component: purpose, limitations, alternatives, scalingPlan. Explain tradeoffs and assumptions, not hidden reasoning.
+Keep each context field to one short clause. Do not repeat the architecture brief or include full API/JSON schemas in component metadata.
 Connections must reference exact component names and have short, directional labels.
 When present, ingress flows from client through load balancing/gateway to services, not directly to databases.
 Describe persistence, cache access and asynchronous workflows accurately, only where required.
 Layout and anchors are calculated by the application; do not spend tokens guessing coordinates.
+Omit optional coordinates, styling, and designGroups from mutation payloads.
 Never describe a draft as production-ready. Never include credentials, authentication tokens or user identity in generated payloads.`,
         ],
         ['placeholder', '{chat_history}'],
@@ -199,7 +201,10 @@ Never describe a draft as production-ready. Never include credentials, authentic
         agent,
         tools,
         verbose: false,
-        maxIterations, // Prevent infinite loops
+        maxIterations: runtime && mode !== 'both' ? 1 : maxIterations,
+        handleToolRuntimeErrors: (error) => {
+          throw error;
+        },
         returnIntermediateSteps: true, // Return reasoning steps
       });
     } catch {
@@ -250,10 +255,11 @@ Never describe a draft as production-ready. Never include credentials, authentic
       );
     }
     const cancellation = new AbortController();
+    const deadline = new AbortController();
     const signal = AbortSignal.any([
       ...(runtime.signal ? [runtime.signal] : []),
       cancellation.signal,
-      AbortSignal.timeout(600_000),
+      deadline.signal,
     ]);
 
     const traceRunId = this.traceService.startRun({
@@ -300,6 +306,13 @@ Never describe a draft as production-ready. Never include credentials, authentic
       signal.throwIfAborted();
       runtime.onProgress?.({ ...phase, runId: traceRunId });
     };
+    // Retain the deadline controller: composed native timeout signals can be
+    // collected before firing on the deployed Node 20 runtime.
+    const deadlineTimer = setTimeout(
+      () => deadline.abort(new Error('Design generation deadline exceeded')),
+      600_000,
+    );
+    deadlineTimer.unref();
     try {
       progress({ phase: 'preparing' });
       const validationEnabled = dto.options?.enableValidationLoop !== false;
@@ -759,6 +772,7 @@ Never describe a draft as production-ready. Never include credentials, authentic
       if (error instanceof BadRequestException) throw error;
       throw new GenerationError(cancelled, activeDesignId);
     } finally {
+      clearTimeout(deadlineTimer);
       this.activeRuns.delete(traceRunId);
     }
   }

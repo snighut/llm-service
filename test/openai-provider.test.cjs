@@ -2,6 +2,7 @@ require('reflect-metadata');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createServer } = require('node:http');
+const { of } = require('rxjs');
 
 test('experimental OpenAI provider handles chat and embeddings', async (t) => {
   const calls = [];
@@ -67,4 +68,99 @@ test('experimental OpenAI provider handles chat and embeddings', async (t) => {
   assert.throws(() => llmProvider(), /OPENAI_API_KEY/);
   process.env.LLM_PROVIDER = 'unknown';
   assert.throws(() => llmProvider(), /Unsupported LLM provider/);
+});
+
+test('real designer executor uses one mutation call and propagates failed writes', async (t) => {
+  const graph = {
+    name: 'Synthetic draft',
+    items: [{ name: 'Synthetic API', type: 'microservice' }],
+    connections: [],
+  };
+  let requests = 0;
+  const server = createServer(async (request, response) => {
+    for await (const _chunk of request) {}
+    requests += 1;
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    response.write(`data: ${JSON.stringify({
+      id: 'synthetic-completion',
+      object: 'chat.completion.chunk',
+      model: 'synthetic-qwen',
+      choices: [{
+        index: 0,
+        delta: {
+          role: 'assistant',
+          tool_calls: [{
+            index: 0,
+            id: 'synthetic-call',
+            type: 'function',
+            function: {
+              name: 'create_system_design',
+              arguments: JSON.stringify(graph),
+            },
+          }],
+        },
+        finish_reason: null,
+      }],
+    })}\n\n`);
+    response.end(`data: ${JSON.stringify({
+      id: 'synthetic-completion',
+      object: 'chat.completion.chunk',
+      model: 'synthetic-qwen',
+      choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+    })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => {
+    server.closeAllConnections();
+    server.close(resolve);
+  }));
+  process.env.DESIGN_LLM_PROVIDER = 'qwen';
+  process.env.QWEN_API_KEY = 'synthetic-nonworking-token';
+  process.env.QWEN_BASE_URL = `http://127.0.0.1:${server.address().port}/v1`;
+  process.env.QWEN_MODEL = 'synthetic-qwen';
+  const { AgentService } = require('../dist/src/agent/agent.service');
+  const { AgentTraceService } = require('../dist/src/agent/agent-trace.service');
+  const { DesignToolsService } = require('../dist/src/agent/tools/design-tools.service');
+
+  for (const failedWrite of [false, true]) {
+    await t.test(failedWrite ? 'a failed write stops without another model call' : 'a committed draft needs no model confirmation pass', async () => {
+      const initialRequests = requests;
+      let writes = 0;
+      let mutations = 0;
+      const tools = new DesignToolsService({
+        post(_url, payload) {
+          writes += 1;
+          if (failedWrite) throw Error('Synthetic private transport detail');
+          return of({ data: {
+            ...payload,
+            id: '3b4df01e-a701-48bd-8f71-c87f9d73594b',
+          } });
+        },
+      });
+      const service = new AgentService(tools, {}, new AgentTraceService());
+      const runtime = {
+        runId: 'synthetic-run',
+        userId: 'synthetic-user',
+        onMutation() { mutations += 1; },
+      };
+      assert.deepEqual(
+        tools.getAllTools('synthetic-nonworking-token', 'create', runtime).map(tool => tool.name),
+        ['create_system_design'],
+      );
+      const executor = service.createAgentExecutor(
+        'synthetic-nonworking-token', 4, 'create', runtime,
+      );
+      const pending = executor.invoke({ input: 'Create a synthetic API draft.', chat_history: [] });
+      if (failedWrite) {
+        await assert.rejects(pending, { message: 'Failed to create design' });
+        assert.equal(mutations, 0);
+      } else {
+        const result = await pending;
+        assert.equal(result.intermediateSteps.length, 1);
+        assert.equal(mutations, 1);
+      }
+      assert.equal(writes, 1);
+      assert.equal(requests - initialRequests, 1);
+    });
+  }
 });
