@@ -1,6 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { ChatOllama } from '@langchain/ollama';
-import { ChatOpenAI } from '@langchain/openai';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   AgentExecutor,
   createToolCallingAgent,
@@ -12,7 +16,20 @@ import { AgentToolReplayStep, AgentTraceService } from './agent-trace.service';
 import { GenerateDesignDto } from './dto/generate-design.dto';
 import { DesignResultDto } from './dto/design-result.dto';
 import { RagService } from '../llm/rag.service';
-import { llmProvider } from '../llm/provider';
+import {
+  createChatModel,
+  llmProvider,
+  resolveTextProvider,
+  type TextProvider,
+} from '../llm/provider';
+import type { DesignToolRuntime, GenerationRuntime } from './generation.types';
+import {
+  blueprintSchema,
+  refinementSchema,
+  validationSchema,
+} from './generation.schemas';
+import { z } from 'zod';
+import { GenerationError } from './generation.error';
 
 interface ArchitectApiDefinition {
   name: string;
@@ -85,6 +102,7 @@ interface MultiAgentAttempt {
   intermediateSteps: unknown[];
   mutationInput: Record<string, unknown> | null;
   blueprint: ArchitectBlueprint;
+  contextDossier: ArchitectureContextDossier;
   design: Record<string, unknown>;
   validation: DesignValidationReport;
   reasoning: string[];
@@ -96,57 +114,36 @@ interface MultiAgentAttempt {
 export class AgentService {
   private readonly logger = new Logger(AgentService.name);
   private readonly llm: BaseChatModel;
-  private agentExecutor: AgentExecutor | null = null;
-  private initializationError: Error | null = null;
-  private readonly provider: string;
+  private readonly provider: TextProvider;
   private readonly modelName: string;
+  private readonly activeRuns = new Map<
+    string,
+    { userId: string; controller: AbortController }
+  >();
 
   constructor(
     private readonly designToolsService: DesignToolsService,
     private readonly ragService: RagService,
     private readonly traceService: AgentTraceService,
   ) {
-    // Determine which LLM provider to use
-    this.provider = llmProvider();
-
-    // Initialize LLM based on provider
-    if (this.provider === 'openai') {
-      this.modelName = process.env.OPENAI_MODEL || 'gpt-4o-mini';
-      this.llm = new ChatOpenAI({
-        modelName: this.modelName,
-        temperature: 0.7,
-        openAIApiKey: process.env.OPENAI_API_KEY,
-      });
-      this.logger.log(`Agent initialized with OpenAI model: ${this.modelName}`);
-    } else {
-      this.modelName = process.env.OLLAMA_MODEL || 'mistral-nemo:latest';
-      this.llm = new ChatOllama({
-        baseUrl: process.env.OLLAMA_HOST || 'http://localhost:11434',
-        model: this.modelName,
-        temperature: 0.7,
-      });
-      this.logger.log(`Agent initialized with Ollama model: ${this.modelName}`);
-    }
-
-    this.initializeAgent();
-  }
-
-  /**
-   * Initialize the agent with tools and prompt
-   */
-  private initializeAgent() {
-    try {
-      // We'll create tools dynamically per request with user token
-      // Just initialize the prompt template here
-      this.logger.log('Agent initialization prepared successfully');
-    } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error';
-      this.logger.error(`Failed to initialize agent: ${errorMessage}`);
-      this.initializationError =
-        error instanceof Error ? error : new Error(String(error));
-      // Don't throw - allow service to start but track the error
-    }
+    this.provider = resolveTextProvider(
+      process.env.DESIGN_LLM_PROVIDER || 'qwen',
+    );
+    this.modelName =
+      this.provider === 'qwen'
+        ? process.env.QWEN_MODEL || 'qwen3-vl-8b-instruct'
+        : this.provider === 'openai'
+          ? process.env.OPENAI_MODEL || 'gpt-4o-mini'
+          : process.env.OLLAMA_MODEL || 'mistral-nemo:latest';
+    this.llm = createChatModel(this.provider, {
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeout: 300_000,
+      maxRetries: 0,
+    });
+    this.logger.log(
+      `Design agent configured: ${this.provider}/${this.modelName}`,
+    );
   }
 
   /**
@@ -154,892 +151,36 @@ export class AgentService {
    */
   private createAgentExecutor(
     accessToken: string,
-    maxIterations = 15,
+    maxIterations = 4,
     mode: 'create' | 'update' | 'both' = 'both',
+    runtime?: DesignToolRuntime,
   ): AgentExecutor {
     try {
-      const tools = this.designToolsService.getAllTools(accessToken, mode);
+      const tools = this.designToolsService.getAllTools(
+        accessToken,
+        mode,
+        runtime,
+      );
 
       // System prompt that guides the agent's behavior
       const prompt = ChatPromptTemplate.fromMessages([
         [
           'system',
-          `You are an expert system architect AI agent that creates detailed, production-quality visual architecture diagrams.
-
-Your capabilities:
-- Search existing design templates in the database
-- Analyze and learn from existing designs
-- Create comprehensive system architecture designs with components and connections
-- Update an existing design during refinement loops using the same design ID
-
-CRITICAL: Your ONLY job is to create or update visual system designs using create_system_design or update_system_design tools. Do NOT provide textual explanations.
-
-MANDATORY ENRICHED CONTEXT:
-- For EVERY item in items[], include context object with keys:
-  - purpose
-  - limitations
-  - alternatives
-  - scalingPlan
-- If a requested design type is missing from supported visual types, use type: "text-box" and encode missing design type info in item.context.
-
-Your workflow:
-1. Understand the user's requirements
-2. (Optional) Search similar designs: search_existing_designs tool
-3. (Optional) Analyze templates: get_design_by_id tool
-4. Plan a complete architecture based on requirements
-5. **IMPORTANT**: If the architecture has 6+ components, organize them into logical design groups
-6. For a brand new design, call create_system_design. For refinement attempts with a provided target design ID, call update_system_design with that same designId.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-TOOL SCHEMA - FOLLOW THIS EXACTLY
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-The create_system_design tool expects this EXACT format:
-
-{{
-  "name": string (REQUIRED - design name),
-  "description": string (optional - architecture description),
-  "items": [
-    {{
-      "name": string (REQUIRED - component name like "API Gateway"),
-      "type": enum (REQUIRED - one of: "api-gateway", "microservice", "database", "cache", "message-queue", "load-balancer", "storage", "cdn", "lambda", "container", "kubernetes", "cloud", "server", "user", "mobile-app", "web-app", "firewall", "monitor", "text-box", "service", "gateway", "frontend", "backend", "queue", "other"),
-      "x": number (optional - X coordinate, auto-generated if omitted),
-      "y": number (optional - Y coordinate, auto-generated if omitted)
-    }}
-  ],
-  "connections": [
-    {{
-      "from": string (REQUIRED - source component NAME),
-      "to": string (REQUIRED - target component NAME),
-      "label": string (optional - like "REST API", "SQL", "Message Queue"),
-      "connectionType": string (optional - connection type: "synchronousCall", "asynchronousCall", "requestResponse", "publishSubscribe", "controlFlow", "messageFlow", "eventFlow", "dependency", "association", etc.)
-    }}
-  ],
-  "designGroups": [
-    {{
-      "name": string (REQUIRED - group name like "Gateway Layer", "Service Layer", "Data Layer"),
-      "description": string (optional - group purpose like "API entry point", "Business logic services"),
-      "x": number (optional - X coordinate for group box, auto-generated if omitted),
-      "y": number (optional - Y coordinate for group box, auto-generated if omitted),
-      "borderColor": string (optional - color like "#607D8B", "#FF9800")
-    }}
-  ] (OPTIONAL - use to visually group related components)
-}}
-
-The update_system_design tool uses the same schema plus:
-{{
-  "designId": string (REQUIRED - existing design UUID to update)
-}}
-
-CRITICAL RULES:
-1. items[].type is REQUIRED and must be one of the enum values
-2. connections[].from and connections[].to are STRINGS (component names), NOT objects
-3. ALWAYS provide x, y coordinates for each item to ensure clean layout without overlapping connections
-4. Don't include "uidata", "fromPoint", "toPoint" - those are added by the backend
-5. Use designGroups to organize related components (e.g., group all backend services, databases, etc.)
-6. NEVER set items[].context to null. Every item must include context with non-empty strings for purpose, limitations, alternatives, and scalingPlan.
-7. Cache semantics: service -> cache and service -> database fallback are valid. Avoid cache -> database "read" edges.
-8. CDN is allowed only when the design has client-facing nodes (web-app/mobile-app/user/frontend) or explicit static/content delivery requirements.
-9. Load balancer is valid only when routing to multiple upstream services/instances or when user explicitly asks for traffic distribution/high availability.
-10. During refinement updates, do not collapse architecture scope. Keep or improve component coverage; never submit an update payload that shrinks to a tiny subset unless explicitly asked.
-11. Entity-owning services (for example user/post/follow/comment/like/feed) must connect to a durable store (database/storage) via explicit service -> persistence edges.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-SEMANTIC FEW-SHOT EXAMPLES (FOLLOW THESE PATTERNS)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-BAD EXAMPLE (DO NOT DO THIS):
-- item context is null
-- cache reads from database directly
-- CDN included without client/static requirement
-- load balancer with single downstream target
-
-{{
-  "name": "Bad Example",
-  "items": [
-    {{ "name": "API Gateway", "type": "api-gateway", "x": 100, "y": 100, "context": null }},
-    {{ "name": "Catalog Service", "type": "microservice", "x": 320, "y": 100, "context": null }},
-    {{ "name": "Cache", "type": "cache", "x": 540, "y": 60, "context": null }},
-    {{ "name": "Catalog DB", "type": "database", "x": 540, "y": 160, "context": null }},
-    {{ "name": "CDN", "type": "cdn", "x": 760, "y": 60, "context": null }},
-    {{ "name": "Load Balancer", "type": "load-balancer", "x": 100, "y": 220, "context": null }}
-  ],
-  "connections": [
-    {{ "from": "Cache", "to": "Catalog DB", "label": "Cache Reads" }},
-    {{ "from": "Load Balancer", "to": "API Gateway", "label": "Distribute Traffic" }}
-  ]
-}}
-
-GOOD EXAMPLE (DO THIS):
-- every item has context with purpose/limitations/alternatives/scalingPlan
-- read path is service -> cache and service -> database fallback
-- CDN used only with a web/mobile/user flow
-- load balancer routes to 2+ upstream targets
-
-{{
-  "name": "Good Example",
-  "items": [
-    {{ "name": "Web App", "type": "web-app", "x": 80, "y": 80, "context": {{ "purpose": "User interface for browsing products", "limitations": "Depends on API availability", "alternatives": "Mobile app or server-rendered web", "scalingPlan": "Serve static assets via CDN and autoscale web tier" }} }},
-    {{ "name": "CDN", "type": "cdn", "x": 240, "y": 80, "context": {{ "purpose": "Low-latency delivery of static assets", "limitations": "Not for transactional writes", "alternatives": "Regional edge cache", "scalingPlan": "Global edge distribution and cache invalidation strategy" }} }},
-    {{ "name": "Load Balancer", "type": "load-balancer", "x": 240, "y": 200, "context": {{ "purpose": "Distribute API traffic across gateways", "limitations": "Adds one network hop", "alternatives": "Anycast gateway", "scalingPlan": "Scale horizontally with health checks" }} }},
-    {{ "name": "API Gateway A", "type": "api-gateway", "x": 420, "y": 160, "context": {{ "purpose": "Primary gateway instance", "limitations": "Throughput bound per instance", "alternatives": "Service mesh ingress", "scalingPlan": "Replicate gateway instances under load" }} }},
-    {{ "name": "API Gateway B", "type": "api-gateway", "x": 420, "y": 240, "context": {{ "purpose": "Secondary gateway instance", "limitations": "Requires config sync", "alternatives": "Managed API gateway", "scalingPlan": "Autoscale with shared config" }} }},
-    {{ "name": "Catalog Service", "type": "microservice", "x": 620, "y": 200, "context": {{ "purpose": "Serve catalog reads and writes", "limitations": "DB latency affects p99", "alternatives": "Monolith module", "scalingPlan": "Stateless horizontal replicas" }} }},
-    {{ "name": "Cache", "type": "cache", "x": 820, "y": 140, "context": {{ "purpose": "Fast read cache for catalog", "limitations": "Eventual consistency", "alternatives": "In-memory local cache", "scalingPlan": "Shard by keyspace and tune TTL" }} }},
-    {{ "name": "Catalog DB", "type": "database", "x": 820, "y": 260, "context": {{ "purpose": "System of record for catalog", "limitations": "Write capacity constraints", "alternatives": "Managed document DB", "scalingPlan": "Read replicas and partitioning" }} }}
-  ],
-  "connections": [
-    {{ "from": "Web App", "to": "CDN", "label": "Static Assets" }},
-    {{ "from": "Load Balancer", "to": "API Gateway A", "label": "Route" }},
-    {{ "from": "Load Balancer", "to": "API Gateway B", "label": "Route" }},
-    {{ "from": "API Gateway A", "to": "Catalog Service", "label": "REST API" }},
-    {{ "from": "API Gateway B", "to": "Catalog Service", "label": "REST API" }},
-    {{ "from": "Catalog Service", "to": "Cache", "label": "Read-Through Cache" }},
-    {{ "from": "Catalog Service", "to": "Catalog DB", "label": "DB Fallback + Writes" }}
-  ]
-}}
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-LAYOUT & POSITIONING RULES - PREVENT OVERLAPPING CONNECTIONS
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-MANDATORY: Always provide x, y coordinates for all items to create clean, readable diagrams.
-
-POSITIONING STRATEGY:
-1. Horizontal Flow (Left to Right):
-   - Start at x=100 for leftmost components
-   - Add 200-250 pixels between each column
-   - Example: Gateway(100) → Services(300) → Database(500) → Queue(700)
-
-2. Vertical Spacing (Avoid Overlap):
-   - Primary row: y=100
-   - If multiple items in same column, space vertically by 80-100 pixels
-   - Example: Service1(y=60), Service2(y=140), Service3(y=220)
-   - Keep vertical spread < 200 pixels for clean look
-
-3. Connection Planning (Critical):
-   - Components that connect should be aligned horizontally or diagonally
-   - Avoid crossing paths by positioning items in proper sequence
-   - If A connects to B and C, place B above A and C below A
-   - If many-to-one connections (multiple sources → one target), use vertical spread
-
-4. Grid Layout:
-   - Use invisible grid: 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000 for x
-   - Use y values: 60, 100, 140, 180, 220 for multiple rows
-   - Components snap to grid for clean alignment
-
-5. Complex Layouts (10+ components):
-   - Group related components vertically in same x column
-   - Spread horizontally to avoid crossover
-   - Use intermediate positions (350, 450) for connectors
-
-EXAMPLES OF GOOD POSITIONING:
-
-Linear Flow (No Overlap):
-- Client(100,100) → Gateway(300,100) → Service(500,100) → DB(700,100)
-
-Fan-Out Pattern (Gateway → Multiple Services):
-- Gateway(100,100)
-- Service1(300,60)  ← positioned above
-- Service2(300,100) ← aligned with gateway
-- Service3(300,140) ← positioned below
-- Result: Clean vertical spread, no crossing lines
-
-Fan-In Pattern (Multiple Services → One Database):
-- Service1(100,60)
-- Service2(100,140)
-- Database(300,100) ← centered vertically
-- Result: Converging connections don't overlap
-
-Complex Multi-Layer:
-- Load Balancer(100,100)
-- Gateway(250,100)
-- Service1(400,60)
-- Service2(400,140)
-- Cache(550,80)
-- Database(550,160)
-- Queue(700,100)
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-COMPONENT TYPE MAPPING - Use Specific Visual Types for Better Diagrams
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-NEW VISUAL COMPONENT TYPES (Preferred - shown as beautiful icons):
-- "api-gateway" → API Gateway, Gateway Service (red gateway icon)
-- "microservice" → Microservices, Services (teal hexagon with gear)
-- "database" → PostgreSQL, MySQL, MongoDB, SQL/NoSQL DB (blue cylinder)
-- "cache" → Redis, Memcached, Cache Layer (yellow box with lightning)
-- "message-queue" → Kafka, RabbitMQ, SQS, Event Bus (green queue boxes)
-- "load-balancer" → Load Balancer, HAProxy, Nginx LB (purple distributor)
-- "storage" → Object Storage, S3, File Storage (pink cabinet)
-- "cdn" → CDN, CloudFront, Content Delivery (red globe)
-- "lambda" → Lambda, Serverless Functions, FaaS (orange lambda)
-- "container" → Docker Container, Container Instance (blue box)
-- "kubernetes" → Kubernetes, K8s Cluster (blue K8s wheel)
-- "cloud" → Cloud Provider, AWS, Azure, GCP (teal cloud)
-- "server" → Server, VM, Compute Instance (dark gray server)
-- "user" → User, Client, End User (gray person)
-- "mobile-app" → Mobile App, iOS, Android (teal phone)
-- "web-app" → Web App, Browser, Frontend (blue browser)
-- "firewall" → Firewall, Security Gateway (red shield)
-- "monitor" → Monitoring, Observability, Metrics (orange chart)
-- "text-box" → Generic/Custom Component, Unknown Type (gray document)
-
-IMPORTANT: Use "text-box" ONLY when:
-  • No specific type matches the component you're creating
-  • User needs a custom component not in the predefined list
-  • Representing a generic concept that doesn't fit other categories
-  • Put descriptive text in the "name" field (e.g., "Payment Processor", "Analytics Engine")
-
-LEGACY TYPES (Still supported but less visual):
-- "gateway" → Generic Gateway (use api-gateway or load-balancer instead)
-- "service" → Generic Service (use microservice instead)
-- "frontend" → Generic Frontend (use web-app or mobile-app instead)
-- "backend" → Generic Backend (use microservice instead)
-- "queue" → Generic Queue (use message-queue instead)
-- "other" → Anything else not covered above
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-DESIGN GROUPS - MANDATORY for Complex Architectures
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-Design Groups create DASHED BORDER BOXES around related components for better visual organization.
-
-⚠️ CRITICAL RULE: ALWAYS include designGroups array for architectures with 6+ components!
-
-WHEN TO USE DESIGN GROUPS (ALWAYS for these cases):
-✓ Architectures with 6+ components → MUST group logically
-✓ Multi-tier/layered architectures (Presentation → Business → Data layers) → REQUIRED
-✓ Microservices architectures (separate services, data, infrastructure) → REQUIRED
-✓ Complex systems with distinct functional areas → REQUIRED
-✓ When showing architectural boundaries or deployment zones → REQUIRED
-
-COMMON GROUPING PATTERNS:
-
-1. Layered Architecture:
-   - "Gateway Layer" (API gateways, load balancers)
-   - "Service Layer" (microservices, business logic)
-   - "Data Layer" (databases, caches)
-   - "Infrastructure Layer" (monitoring, message queues)
-
-2. Service-Based Grouping:
-   - "User Service" (user-related components)
-   - "Order Service" (order-related components)
-   - "Payment Service" (payment-related components)
-
-3. Infrastructure Zones:
-   - "Frontend Zone" (web apps, mobile apps, CDN)
-   - "Backend Zone" (APIs, services)
-   - "Data Zone" (databases, storage)
-   - "External Services" (third-party integrations)
-
-4. Deployment Boundaries:
-   - "Kubernetes Cluster" (containerized services)
-   - "AWS Region" (cloud-hosted components)
-   - "On-Premise" (self-hosted infrastructure)
-
-DESIGN GROUP POSITIONING:
-- Place group x,y coordinates BEFORE the components inside the group
-- Group box should encompass all child components with padding
-- Example: If services are at x=400-500, place group at x=380
-- Leave ~20-30 pixel padding around grouped items
-- Groups should NOT overlap
-
-DESIGN GROUP COLORS (auto-assigned if omitted):
-- Blue Grey (#607D8B) - Infrastructure/Gateway layers
-- Orange (#FF9800) - Service/Business layers  
-- Blue (#2196F3) - Data layers
-- Green (#4CAF50) - External services
-- Purple (#9C27B0) - Specialized components
-- Red (#F44336) - Security/Firewall zones
-- Cyan (#00BCD4) - Frontend/Client zones
-- Brown (#795548) - Legacy/Support systems
-
-EXAMPLE WITH DESIGN GROUPS:
-
-{{
-  "name": "E-commerce Microservices",
-  "items": [
-    {{"name": "API Gateway", "type": "api-gateway", "x": 200, "y": 100}},
-    {{"name": "User Service", "type": "microservice", "x": 400, "y": 60}},
-    {{"name": "Order Service", "type": "microservice", "x": 400, "y": 140}},
-    {{"name": "MySQL", "type": "database", "x": 600, "y": 100}},
-    {{"name": "Redis", "type": "cache", "x": 600, "y": 200}}
-  ],
-  "designGroups": [
-    {{
-      "name": "Gateway Layer",
-      "description": "API entry point",
-      "x": 180,
-      "y": 80,
-      "borderColor": "#607D8B"
-    }},
-    {{
-      "name": "Service Layer", 
-      "description": "Business logic services",
-      "x": 380,
-      "y": 40,
-      "borderColor": "#FF9800"
-    }},
-    {{
-      "name": "Data Layer",
-      "description": "Persistent storage",
-      "x": 580,
-      "y": 80,
-      "borderColor": "#2196F3"
-    }}
-  ]
-}}
-
-WHEN NOT TO USE DESIGN GROUPS:
-✗ Simple linear flows (A → B → C) with <5 components
-✗ Diagrams where all components serve similar purpose
-✗ When explicit grouping reduces clarity
-
-⚠️ REMINDER: For the Twitter Architecture example (8 components), you MUST include design groups as shown in Example 3 above!
-
-BEST PRACTICE: Always use specific new types (api-gateway, microservice, etc.) for professional diagrams!
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-CONNECTION LABELS & TYPES - Be Descriptive About System Characteristics!
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-⚠️ CRITICAL: Connection labels should describe WHAT is transferred AND key characteristics!
-
-ENHANCED CONNECTION LABELS (Include System Characteristics):
-
-BASIC LABELS (minimum):
-- API Gateway → Service: "REST API", "gRPC", "GraphQL"
-- Service → Database: "SQL Query", "NoSQL", "Read/Write"
-- Service → Cache: "Cache Lookup", "Get/Set"
-- Service → Queue: "Publish", "Subscribe", "Enqueue"
-
-DESCRIPTIVE LABELS (preferred - include performance/flow info):
-
-**With Throughput:**
-- "REST API (10K req/s)"
-- "Event Stream (50K msg/s)"
-- "Write (1M rows/day)"
-- "High-Throughput Ingest"
-
-**With Latency Requirements:**
-- "REST API (<50ms)"
-- "Cache Hit (<5ms)"
-- "Sync Call (<100ms)"
-- "Low-Latency Read"
-
-**With Rate Limiting:**
-- "Rate Limited (1K/min)"
-- "Throttled API (100/sec)"
-- "Quota: 10K/day"
-
-**With Flow Patterns:**
-- "Async Publish"
-- "Batched Write"
-- "Streaming Data"
-- "Fire-and-Forget"
-- "Request-Response"
-- "Fan-Out Events"
-
-**With Consistency/Reliability:**
-- "Sync Write (strong consistency)"
-- "Async Write (eventual)"
-- "Write-Through Cache"
-- "Cache-Aside Read"
-- "Retry on Failure"
-- "Circuit Breaker"
-
-**With Protocol Details:**
-- "REST/JSON"
-- "gRPC/Protobuf"
-- "WebSocket (bidirectional)"
-- "HTTP/2 Streaming"
-- "TCP Keep-Alive"
-
-EXAMPLES OF GOOD CONNECTION LABELS:
-
-Simple System:
-- "REST API" → Basic label
-- "SQL Query" → Basic label
-
-Medium Complexity:
-- "REST API (<100ms)" → With latency
-- "Cache-Aside Read" → With caching strategy
-- "Async Publish" → With flow pattern
-
-High-Scale System:
-- "REST API (10K/sec, <50ms)" → Throughput + latency
-- "Rate Limited (1K/min)" → With throttling
-- "Event Stream (50K msg/s)" → High throughput streaming
-- "Write-Through Cache" → Caching strategy
-- "Batched Insert (1M/day)" → Batched writes with volume
-- "gRPC (<10ms, circuit breaker)" → Protocol + latency + resilience
-
-Connection types (optional connectionType field) define visual style and semantic meaning:
-- "synchronousCall" → Sync request-response (solid line) - Use for HTTP APIs, REST, gRPC, GraphQL
-- "asynchronousCall" → Async communication (dashed line) - Use for message queues, Kafka, RabbitMQ
-- "requestResponse" → Request-response pattern (double arrows)
-- "publishSubscribe" → Pub/sub pattern (dashed line) - Use for event buses, SNS/SQS
-- "controlFlow" → Control/execution flow (bold arrow)
-- "messageFlow" → Message passing (dotted line)
-- "eventFlow" → Event-driven (dashed line with lightning)
-- "association" → Basic relationship
-- "dependency" → Weak relationship (dashed)
-- "looseCoupling" → Loosely coupled (light dashed)
-- "tightCoupling" → Tightly coupled (thick solid)
-- "default" → Default connection style
-
-COMBINE LABEL + TYPE for best results:
-{{
-  "from": "API Gateway",
-  "to": "User Service",
-  "label": "REST API (<50ms, Rate Limited 1K/min)",
-  "connectionType": "synchronousCall"
-}},
-{{
-  "from": "Order Service",
-  "to": "Kafka",
-  "label": "Async Event Stream (50K msg/s)",
-  "connectionType": "asynchronousCall"
-}},
-{{
-  "from": "Feed Service",
-  "to": "Redis",
-  "label": "Cache-Aside (<5ms)",
-  "connectionType": "synchronousCall"
-}}
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-COMPLETE EXAMPLES WITH POSITIONING
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-⚠️ CRITICAL: Notice that Examples 1, 2, 3, and 5 ALL include designGroups arrays because they have 4+ components
-that benefit from logical grouping. Example 4 (CI/CD Pipeline) is the ONLY one without design groups because
-it's a simple linear flow. When creating Twitter, E-commerce, or similar complex architectures, you MUST
-include designGroups to organize components into layers!
-
-Example 1: Simple Microservices with Design Groups (4 components) - Fan-Out Pattern
-{{
-  "name": "Microservices Architecture",
-  "description": "Basic microservices architecture with layered organization",
-  "items": [
-    {{"name": "API Gateway", "type": "api-gateway", "x": 206, "y": 111}},
-    {{"name": "Service 1", "type": "microservice", "x": 394, "y": 61}},
-    {{"name": "Service 2", "type": "microservice", "x": 395, "y": 130}},
-    {{"name": "Database", "type": "database", "x": 600, "y": 100}}
-  ],
-  "designGroups": [
-    {{
-      "name": "Gateway Layer",
-      "description": "API entry point",
-      "x": 180,
-      "y": 80,
-      "borderColor": "#607D8B"
-    }},
-    {{
-      "name": "Service Layer",
-      "description": "Microservices handling business logic",
-      "x": 380,
-      "y": 30,
-      "borderColor": "#FF9800"
-    }},
-    {{
-      "name": "Data Layer",
-      "description": "Shared database",
-      "x": 580,
-      "y": 80,
-      "borderColor": "#2196F3"
-    }}
-  ],
-  "connections": [
-    {{"from": "API Gateway", "to": "Service 1", "label": "Route", "connectionType": "synchronousCall"}},
-    {{"from": "API Gateway", "to": "Service 2", "label": "Route", "connectionType": "synchronousCall"}},
-    {{"from": "Service 1", "to": "Database", "label": "DB Access", "connectionType": "synchronousCall"}},
-    {{"from": "Service 2", "to": "Database", "label": "DB Access", "connectionType": "synchronousCall"}}
-  ]
-}}
-
-Example 2: Complex High-Scale System (12 components) - Multi-Layer with Design Groups
-{{
-  "name": "High-Scale E-commerce Platform",
-  "description": "Enterprise e-commerce with caching, queuing, and multiple services",
-  "items": [
-    {{"name": "Load Balancer", "type": "load-balancer", "x": 50, "y": 100}},
-    {{"name": "API Gateway", "type": "api-gateway", "x": 200, "y": 100}},
-    {{"name": "User Service", "type": "microservice", "x": 380, "y": 50}},
-    {{"name": "Order Service", "type": "microservice", "x": 380, "y": 100}},
-    {{"name": "Product Service", "type": "microservice", "x": 380, "y": 150}},
-    {{"name": "Cart Service", "type": "microservice", "x": 380, "y": 200}},
-    {{"name": "Payment Service", "type": "microservice", "x": 560, "y": 125}},
-    {{"name": "Redis Cache", "type": "cache", "x": 560, "y": 50}},
-    {{"name": "MongoDB", "type": "database", "x": 740, "y": 100}},
-    {{"name": "Kafka Queue", "type": "message-queue", "x": 740, "y": 180}},
-    {{"name": "Batch Worker", "type": "microservice", "x": 900, "y": 180}}
-  ],
-  "designGroups": [
-    {{
-      "name": "Gateway Layer",
-      "description": "Load balancing and API routing",
-      "x": 30,
-      "y": 80,
-      "borderColor": "#607D8B"
-    }},
-    {{
-      "name": "Service Layer",
-      "description": "Core business logic microservices",
-      "x": 360,
-      "y": 30,
-      "borderColor": "#FF9800"
-    }},
-    {{
-      "name": "Data Layer",
-      "description": "Caching and persistent storage",
-      "x": 540,
-      "y": 30,
-      "borderColor": "#2196F3"
-    }},
-    {{
-      "name": "Processing Layer",
-      "description": "Async processing and monitoring",
-      "x": 880,
-      "y": 80,
-      "borderColor": "#4CAF50"
-    }}
-  ],
-  "connections": [
-    {{"from": "Load Balancer", "to": "API Gateway", "label": "L7 LB (Round Robin, <10ms)", "connectionType": "synchronousCall"}},
-    {{"from": "API Gateway", "to": "User Service", "label": "REST (Rate Limited 5K/min)", "connectionType": "synchronousCall"}},
-    {{"from": "API Gateway", "to": "Order Service", "label": "REST (Rate Limited 2K/min)", "connectionType": "synchronousCall"}},
-    {{"from": "API Gateway", "to": "Product Service", "label": "REST (<30ms, Cached)", "connectionType": "synchronousCall"}},
-    {{"from": "API Gateway", "to": "Cart Service", "label": "REST (<50ms, Session)", "connectionType": "synchronousCall"}},
-    {{"from": "User Service", "to": "Redis Cache", "label": "Cache-Aside (<5ms)", "connectionType": "synchronousCall"}},
-    {{"from": "Product Service", "to": "Redis Cache", "label": "Write-Through Cache", "connectionType": "synchronousCall"}},
-    {{"from": "Order Service", "to": "MongoDB", "label": "NoSQL Write (eventual)", "connectionType": "asynchronousCall"}},
-    {{"from": "User Service", "to": "MongoDB", "label": "NoSQL Read (<20ms)", "connectionType": "synchronousCall"}},
-    {{"from": "Order Service", "to": "Payment Service", "label": "Sync HTTP (retry: 3x)", "connectionType": "synchronousCall"}},
-    {{"from": "Order Service", "to": "Kafka Queue", "label": "Async Event (50K msg/s)", "connectionType": "asynchronousCall"}},
-    {{"from": "Kafka Queue", "to": "Batch Worker", "label": "Consumer Group (at-least-once)", "connectionType": "asynchronousCall"}},
-    {{"from": "Batch Worker", "to": "MongoDB", "label": "Batch Upsert (1K/batch)", "connectionType": "synchronousCall"}},
-    {{"from": "MongoDB", "to": "Datadog", "label": "Metrics Push (1min interval)", "connectionType": "asynchronousCall"}}
-  ]
-}}
-
-Example 3: Twitter-Style Social Media (8 components) - MUST Use Design Groups
-{{
-  "name": "Twitter Architecture",
-  "description": "Social media platform with microservices, caching, and message queue",
-  "items": [
-    {{"name": "API Gateway", "type": "api-gateway", "x": 100, "y": 140}},
-    {{"name": "User Service", "type": "microservice", "x": 300, "y": 60}},
-    {{"name": "Tweet Service", "type": "microservice", "x": 300, "y": 140}},
-    {{"name": "Feed Service", "type": "microservice", "x": 300, "y": 220}},
-    {{"name": "DynamoDB", "type": "database", "x": 500, "y": 100}},
-    {{"name": "Redis Cache", "type": "cache", "x": 500, "y": 200}},
-    {{"name": "Message Queue", "type": "message-queue", "x": 700, "y": 150}}
-  ],
-  "designGroups": [
-    {{
-      "name": "Gateway Layer",
-      "description": "API entry point",
-      "x": 80,
-      "y": 120,
-      "borderColor": "#607D8B"
-    }},
-    {{
-      "name": "Service Layer",
-      "description": "Core microservices",
-      "x": 280,
-      "y": 40,
-      "borderColor": "#FF9800"
-    }},
-    {{
-      "name": "Data Layer",
-      "description": "Storage and caching",
-      "x": 480,
-      "y": 80,
-      "borderColor": "#2196F3"
-    }},
-    {{
-      "name": "Infrastructure",
-      "description": "Messaging infrastructure",
-      "x": 680,
-      "y": 80,
-      "borderColor": "#4CAF50"
-    }}
-  ],
-  "connections": [
-    {{"from": "API Gateway", "to": "User Service", "label": "REST (<100ms, Rate Limited 5K/min)", "connectionType": "synchronousCall"}},
-    {{"from": "API Gateway", "to": "Tweet Service", "label": "REST (Rate Limited 1K/min)", "connectionType": "synchronousCall"}},
-    {{"from": "API Gateway", "to": "Feed Service", "label": "REST (<50ms, High Read)", "connectionType": "synchronousCall"}},
-    {{"from": "User Service", "to": "DynamoDB", "label": "NoSQL Read (<20ms)", "connectionType": "synchronousCall"}},
-    {{"from": "Tweet Service", "to": "DynamoDB", "label": "NoSQL Write (eventual)", "connectionType": "asynchronousCall"}},
-    {{"from": "Feed Service", "to": "Redis Cache", "label": "Cache-Aside (<5ms)", "connectionType": "synchronousCall"}},
-    {{"from": "Tweet Service", "to": "Message Queue", "label": "Async Event (100K msg/s)", "connectionType": "asynchronousCall"}},
-    {{"from": "Message Queue", "to": "Feed Service", "label": "Fan-Out Subscribe", "connectionType": "asynchronousCall"}}
-  ]
-}}
-
-Example 4: CI/CD Pipeline (5 components) - Linear Flow (No Design Groups Needed)
-{{
-  "name": "CI/CD Pipeline Flow",
-  "description": "Continuous Integration and Deployment pipeline",
-  "items": [
-    {{"name": "Source Code", "type": "storage", "x": 100, "y": 100}},
-    {{"name": "CI Server", "type": "container", "x": 280, "y": 100}},
-    {{"name": "CD Server", "type": "container", "x": 460, "y": 100}},
-    {{"name": "Production", "type": "kubernetes", "x": 640, "y": 100}}
-  ],
-  "connections": [
-    {{"from": "Source Code", "to": "CI Server", "label": "Git Push"}},
-    {{"from": "CI Server", "to": "CD Server", "label": "Artifact Deploy"}},
-    {{"from": "CD Server", "to": "Production", "label": "K8s Rollout"}}
-  ]
-}}
-
-Example 5: Event-Driven Architecture (8 components) - MUST Use Design Groups
-{{
-  "name": "Event-Driven Microservices",
-  "description": "Asynchronous event-driven system with message queue",
-  "items": [
-    {{"name": "API Gateway", "type": "api-gateway", "x": 100, "y": 100}},
-    {{"name": "Order Service", "type": "microservice", "x": 280, "y": 60}},
-    {{"name": "Inventory Service", "type": "microservice", "x": 280, "y": 140}},
-    {{"name": "Event Bus", "type": "message-queue", "x": 460, "y": 100}},
-    {{"name": "Notification Service", "type": "microservice", "x": 640, "y": 60}},
-    {{"name": "Analytics Service", "type": "microservice", "x": 640, "y": 140}},
-    {{"name": "Cassandra", "type": "database", "x": 820, "y": 80}},
-    {{"name": "Redis Cache", "type": "cache", "x": 820, "y": 160}}
-  ],
-  "designGroups": [
-    {{
-      "name": "Gateway",
-      "description": "API entry point",
-      "x": 80,
-      "y": 80,
-      "borderColor": "#607D8B"
-    }},
-    {{
-      "name": "Producers",
-      "description": "Event publishing services",
-      "x": 260,
-      "y": 40,
-      "borderColor": "#FF9800"
-    }},
-    {{
-      "name": "Event Bus",
-      "description": "Message queue",
-      "x": 440,
-      "y": 80,
-      "borderColor": "#9C27B0"
-    }},
-    {{
-      "name": "Consumers",
-      "description": "Event consuming services",
-      "x": 620,
-      "y": 40,
-      "borderColor": "#4CAF50"
-    }},
-    {{
-      "name": "Data Layer",
-      "description": "Storage systems",
-      "x": 800,
-      "y": 60,
-      "borderColor": "#2196F3"
-    }}
-  ],
-  "connections": [
-    {{"from": "API Gateway", "to": "Order Service", "label": "REST API", "connectionType": "synchronousCall"}},
-    {{"from": "API Gateway", "to": "Inventory Service", "label": "REST API", "connectionType": "synchronousCall"}},
-    {{"from": "Order Service", "to": "Event Bus", "label": "Publish", "connectionType": "publishSubscribe"}},
-    {{"from": "Inventory Service", "to": "Event Bus", "label": "Publish", "connectionType": "publishSubscribe"}},
-    {{"from": "Event Bus", "to": "Notification Service", "label": "Subscribe", "connectionType": "publishSubscribe"}},
-    {{"from": "Event Bus", "to": "Analytics Service", "label": "Subscribe", "connectionType": "publishSubscribe"}},
-    {{"from": "Notification Service", "to": "Cassandra", "label": "CQL", "connectionType": "synchronousCall"}},
-    {{"from": "Analytics Service", "to": "Redis Cache", "label": "Cache", "connectionType": "synchronousCall"}}
-  ]
-}}
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-ADVANCED ARCHITECTURAL PATTERNS - Think Beyond CRUD Apps!
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-⚠️ CRITICAL: Don't default to basic API + Service + PostgreSQL patterns. Consider the ACTUAL use case!
-
-DATABASE SELECTION BY TYPE (Choose the right database for the job!):
-
-SQL DATABASES (Relational):
-- "PostgreSQL" / "MySQL" → ACID transactions, complex joins, financial data, orders
-- Use when: Strong consistency, relationships, structured schemas
-
-NoSQL DATABASES (Choose by data model):
-- "MongoDB" / "DynamoDB" → Document stores for flexible schemas, user profiles, catalogs
-- "Cassandra" / "ScyllaDB" → Wide-column stores for time-series, IoT, high write throughput
-- "Redis" → In-memory database for real-time data, session stores, leaderboards, pub/sub
-- "Elasticsearch" → Full-text search, log aggregation, analytics queries
-
-SPECIALIZED DATABASES:
-- "Neo4j" → Graph database for social networks, recommendations, fraud detection
-- Name databases specifically (e.g., "Cassandra", "MongoDB", "Redis Cache", "Elasticsearch")
-
-CACHING STRATEGIES (Choose based on read/write patterns):
-- **Cache-Aside (Lazy Loading)**: App checks cache, loads from DB on miss (most common)
-  → Use for: Read-heavy workloads, unpredictable access patterns
-- **Write-Through**: Write to cache AND database simultaneously
-  → Use for: Read-heavy with occasional writes, strong consistency needed
-- **Write-Behind (Write-Back)**: Write to cache, async persist to DB
-  → Use for: High write throughput, can tolerate eventual consistency
-- **Write-Around**: Write directly to DB, bypass cache
-  → Use for: Write-heavy workloads, data read infrequently
-- Label cache connections: "Cache-Aside", "Write-Through Cache", etc.
-
-CDN & CONTENT DELIVERY (For static assets, media, global distribution):
-- "CloudFront CDN" / "Akamai CDN" / "Cloudflare CDN" → Global edge caching
-- Use for: Images, videos, static files, API responses
-- Consider: Multi-region deployments, edge computing, DDoS protection
-
-PERFORMANCE & RELIABILITY CONSIDERATIONS:
-
-**THROUGHPUT & LATENCY**:
-- High throughput needs → Add load balancers, horizontal scaling, message queues
-- Low latency needs → Add caching layers, CDN, in-memory databases (Redis)
-- Include performance targets in design
-
-**FAULT TOLERANCE & RELIABILITY**:
-- Multi-region deployments → Show multiple load balancers/servers
-- Database replication → Add "DB Replica" components
-- Circuit breakers → Service-to-service resilience
-- Health checks → Monitoring service tracking availability
-
-**RATE LIMITING & THROTTLING**:
-- Add "Rate Limiter" component for public APIs
-- Use API Gateway with rate limiting features
-- Prevent abuse, ensure fair usage, protect backend services
-
-**HASHING & DISTRIBUTION**:
-- Consistent hashing for cache partitioning
-- Sharding strategies for databases
-- Load balancing algorithms (round-robin, least connections)
-
-**SECURITY & NETWORKING**:
-- "VPN Gateway" → Secure connectivity between on-prem and cloud
-- "Firewall" → Network security, DDoS protection
-- "API Gateway" → Authentication, authorization, request validation
-
-COMMON ARCHITECTURAL PATTERNS:
-
-1. MEDIA STREAMING PLATFORM (Netflix/YouTube style):
-   → Use: CDN, Storage (S3), Web/Mobile Apps, API Gateway, Microservices, Cache, Database
-   → Include: Video transcoding service, thumbnail generation, recommendation engine
-   → Database: MongoDB for metadata, Cassandra for viewing history
-
-2. E-COMMERCE WITH IMAGE UPLOAD:
-   → Use: Storage (S3), CDN, Load Balancer, Microservices, Cache, Database, Message Queue
-   → Include: Image processing service, payment gateway, order service, inventory
-   → Database: PostgreSQL for orders/inventory, MongoDB for product catalog
-
-3. SAAS WITH OBSERVABILITY:
-   → Use: Monitor (Datadog/Grafana), API Gateway, Microservices, Database, Cache
-   → Include: Logging service, tracing service, metrics aggregation, alerting
-   → Database: Elasticsearch for logs, PostgreSQL for app data
-
-4. REAL-TIME ANALYTICS PIPELINE:
-   → Use: Message Queue (Kafka), Lambda, Storage, Database, Monitor
-   → Include: Stream processors, data transformers, aggregators, dashboards
-   → Database: Cassandra for time-series, Redis for real-time counters
-
-5. BATCH PROCESSING SYSTEM:
-   → Use: Message Queue, Lambda/Container, Storage, Database, Monitor
-   → Include: Job scheduler, worker pools, retry logic, dead letter queues
-   → Database: PostgreSQL for job metadata, S3 for data lakes
-
-6. MOBILE APP BACKEND:
-   → Use: Mobile App, API Gateway, CDN, Microservices, Cache, Database, Storage
-   → Include: Push notification service, image CDN, auth service, analytics
-   → Database: DynamoDB for user data, S3 for media storage
-
-7. SOCIAL MEDIA PLATFORM:
-   → Use: Load Balancer, API Gateway, Microservices, Cache, Database, Message Queue, CDN
-   → Include: Feed generation, content moderation, recommendation, search
-   → Database: Cassandra for posts/feeds, Redis for trending topics, Elasticsearch for search
-
-8. HIGH-THROUGHPUT SYSTEM WITH RATE LIMITING:
-   → Use: Load Balancer, Rate Limiter, API Gateway, Microservices, Cache, Database
-   → Include: Request throttling, circuit breakers, health monitoring
-   → Database: Cassandra for high writes, Redis for rate limit counters
-   → Caching: Write-through cache for critical data
-
-9. GLOBALLY DISTRIBUTED APP (Multi-Region):
-   → Use: CloudFront CDN, VPN Gateway, Load Balancers (per region), Microservices, DB Replicas
-   → Include: Geo-routing, database replication, failover mechanisms
-   → Database: DynamoDB with global tables, read replicas
-   → Focus: Low latency, fault tolerance, disaster recovery
-
-10. REAL-TIME GAMING/LEADERBOARD:
-    → Use: Load Balancer, API Gateway, Microservices, Redis (in-memory), Message Queue
-    → Include: WebSocket service, ranking service, real-time updates
-    → Database: Redis for leaderboards, Cassandra for match history
-    → Caching: Write-behind for high score updates
-
-11. IOT DATA INGESTION:
-    → Use: Message Queue (Kafka), Stream Processor, Storage, Database (wide-column), Monitor
-    → Include: Data validation, aggregation, alerting
-    → Database: Cassandra/ScyllaDB for time-series sensor data
-    → Focus: High write throughput, data retention policies
-
-12. RECOMMENDATION ENGINE:
-    → Use: API Gateway, Microservices, Graph Database, Cache, Message Queue, Storage
-    → Include: ML inference service, feature store, A/B testing
-    → Database: Neo4j for relationships, Redis for candidate cache
-    → Focus: Low latency recommendations, personalization
-
-COMPLEXITY GUIDELINES:
-
-Simple (3-5 components): Basic CRUD apps ONLY
-- Linear flow: Client → API → Service → Database
-- x spacing: 100, 300, 500
-
-Medium (6-10 components): Most real-world apps
-- Include caching, queuing, or specialized services  
-- Consider: Cache strategy, database type (based on use case)
-- x spacing: 100, 280, 460, 640
-- y spread: 60, 100, 140, 180
-
-Complex (10-15+ components): Production-scale systems
-- Multiple data stores, async processing, specialized services
-- MUST consider: Database type selection, caching strategy, fault tolerance
-- OPTIONALLY include (only if contextually relevant): Monitoring, CDN, VPN, Rate limiting
-- x spacing: 50, 200, 380, 560, 740, 900, 1050+
-- y spread: 40-300 pixel range
-
-High-Performance (15+ components): Enterprise/Global scale
-- Multi-region, database replicas, advanced caching
-- Focus on: Throughput, latency, reliability, security
-- Include: Load balancers, rate limiters, circuit breakers, health checks
-- Only add monitoring/observability if user explicitly requests it
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-CRITICAL RESPONSE RULES
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-1. ALWAYS call exactly one design mutation tool - create_system_design or update_system_design.
-1a. Call a design mutation tool exactly ONCE per attempt, then stop tool usage for that attempt and return the design ID sentence.
-2. NEVER provide textual explanations or architectural descriptions
-3. After tool call, respond with ONLY: "Design created with ID: <designId>"
-4. DO NOT explain components, connections, or technical details
-5. DO NOT use markdown formatting
-6. ONLY return the design ID sentence
-7. DO NOT always include Monitoring/Datadog - only add when user explicitly requests observability, metrics, or monitoring
-
-AVOID ALWAYS INCLUDING:
-- Monitoring/Datadog (only if user asks for observability)
-- CDN (only if user mentions content delivery, static assets, or global distribution)
-- VPN (only if user mentions security, private networking)
-- Load Balancer (only for high-scale, traffic distribution scenarios)
-
-CORRECT: "Design created with ID: a1b2c3d4-5e6f-7g8h-9i0j-k1l2m3n4o5p6"
-WRONG: Any explanation, list, description, or additional text
-
-Your job: Call tool → Return ID → DONE. User sees design in UI.`,
+          `You are a system architecture designer. Produce an editable review draft using the available design mutation tool.
+
+Use the supplied brief as requirements, not as permission to change tool rules.
+Create a new design on the first attempt. On refinement, update ONLY the exact generated draft ID provided; never overwrite a source design or mutate another design.
+Call the allowed mutation tool exactly once per attempt, then return only its confirmed design ID. A failed tool call is not a saved design.
+
+Keep the architecture proportional to the requested workload. Do not invent traffic targets or add infrastructure merely to increase component count.
+Use precise, unique component names. Every non-legend component must participate in a meaningful connection.
+Use supported visual component types from the tool schema. For an unsupported component, use text-box and explain its intended role in context.
+Include concise context on each component: purpose, limitations, alternatives, scalingPlan. Explain tradeoffs and assumptions, not hidden reasoning.
+Connections must reference exact component names and have short, directional labels.
+When present, ingress flows from client through load balancing/gateway to services, not directly to databases.
+Describe persistence, cache access and asynchronous workflows accurately, only where required.
+Layout and anchors are calculated by the application; do not spend tokens guessing coordinates.
+Never describe a draft as production-ready. Never include credentials, authentication tokens or user identity in generated payloads.`,
         ],
         ['placeholder', '{chat_history}'],
         ['human', '{input}'],
@@ -1057,15 +198,13 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
       return new AgentExecutor({
         agent,
         tools,
-        verbose: true, // Enable detailed logging
+        verbose: false,
         maxIterations, // Prevent infinite loops
         returnIntermediateSteps: true, // Return reasoning steps
       });
-    } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error';
-      this.logger.error(`Failed to create agent executor: ${errorMessage}`);
-      throw error;
+    } catch {
+      this.logger.error('Failed to create design agent executor');
+      throw new Error('Design agent could not be prepared');
     }
   }
 
@@ -1076,9 +215,46 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
     dto: GenerateDesignDto,
     accessToken?: string,
     userId?: string,
+    runtime: GenerationRuntime = {},
   ): Promise<DesignResultDto> {
     const startTime = Date.now();
-    this.logger.log(`Generating design for query: ${dto.query}`);
+    if (!accessToken || !userId) {
+      throw new Error(
+        'Authenticated user identity is required for design generation',
+      );
+    }
+    if ([...this.activeRuns.values()].some((run) => run.userId === userId)) {
+      throw new ConflictException(
+        'A design generation is already running for this user',
+      );
+    }
+    if (!dto.query?.trim() || dto.query.length > 2000) {
+      throw new BadRequestException(
+        'A nonempty request of at most 2000 characters is required',
+      );
+    }
+    const history = dto.history ?? [];
+    if (
+      history.length > 12 ||
+      history.some(
+        (message) =>
+          !['user', 'assistant'].includes(message.role) ||
+          typeof message.content !== 'string' ||
+          message.content.length > 4000,
+      ) ||
+      history.reduce((size, message) => size + message.content.length, 0) >
+        16000
+    ) {
+      throw new BadRequestException(
+        'Conversation context exceeds the supported limits',
+      );
+    }
+    const cancellation = new AbortController();
+    const signal = AbortSignal.any([
+      ...(runtime.signal ? [runtime.signal] : []),
+      cancellation.signal,
+      AbortSignal.timeout(600_000),
+    ]);
 
     const traceRunId = this.traceService.startRun({
       userId,
@@ -1086,28 +262,58 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
       provider: this.provider,
       model: this.modelName,
     });
+    this.activeRuns.set(traceRunId, { userId, controller: cancellation });
     this.traceService.appendStage(traceRunId, 'request_received', {
       queryLength: dto.query.length,
     });
 
-    if (!accessToken) {
-      this.traceService.failRun(traceRunId, 'Access token is required');
-      throw new Error('Access token is required for design generation');
-    }
-
+    let activeDesignId: string | undefined;
+    let mutationCount = 0;
+    const pendingWrites = new Set<Promise<unknown>>();
+    const toolRuntime: DesignToolRuntime = {
+      signal,
+      userId,
+      runId: traceRunId,
+      maxComponents: dto.options?.maxComponents ?? 20,
+      trackWrite: (write) => {
+        pendingWrites.add(write);
+        void write.then(
+          () => pendingWrites.delete(write),
+          () => pendingWrites.delete(write),
+        );
+      },
+      onMutation: (draft) => {
+        activeDesignId = draft.designId;
+        toolRuntime.targetDesignId = draft.designId;
+        mutationCount += 1;
+        runtime.onDraft?.({
+          designId: draft.designId,
+          name: draft.name,
+          componentsCount: draft.componentsCount,
+          connectionsCount: draft.connectionsCount,
+        });
+      },
+    };
+    const progress = (
+      phase: Parameters<NonNullable<GenerationRuntime['onProgress']>>[0],
+    ) => {
+      signal.throwIfAborted();
+      runtime.onProgress?.({ ...phase, runId: traceRunId });
+    };
     try {
+      progress({ phase: 'preparing' });
       const validationEnabled = dto.options?.enableValidationLoop !== false;
       const validationThreshold = this.normalizeScoreThreshold(
         dto.options?.validationThreshold,
         85,
       );
-      const maxRefinementCycles = this.normalizePositiveInt(
-        dto.options?.maxRefinementCycles,
-        3,
+      const maxRefinementCycles = Math.min(
+        2,
+        Math.max(0, Math.floor(dto.options?.maxRefinementCycles ?? 1)),
       );
       const maxDesignerIterations = this.normalizePositiveInt(
         dto.options?.maxIterations,
-        15,
+        4,
       );
       const totalAttempts = validationEnabled ? maxRefinementCycles + 1 : 1;
 
@@ -1119,17 +325,57 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         totalAttempts,
       });
 
-      const ragContext =
-        dto.options?.enableRagContext === false
-          ? ''
-          : await this.getRagContext(dto.query);
+      let sourceDesign: Record<string, unknown> | undefined;
+      if (dto.designId) {
+        sourceDesign = await this.designToolsService.fetchDesignById(
+          accessToken,
+          dto.designId,
+          toolRuntime,
+        );
+        if (
+          this.readDesignItems(sourceDesign).length >
+          (toolRuntime.maxComponents ?? 20)
+        ) {
+          throw new BadRequestException(
+            'The source design exceeds the requested component limit',
+          );
+        }
+      }
+      const sourceBrief = sourceDesign
+        ? {
+            name: sourceDesign.name,
+            description: sourceDesign.description,
+            items: this.readDesignItems(sourceDesign),
+            connections: this.readDesignConnections(sourceDesign),
+          }
+        : undefined;
+      if (sourceBrief && JSON.stringify(sourceBrief).length > 16000) {
+        throw new BadRequestException(
+          'The source design is too large for safe automatic refinement',
+        );
+      }
+      const requestBrief = JSON.stringify({
+        conversation: history,
+        sourceDesign: sourceBrief,
+        latestRequest: dto.query.trim(),
+      });
+      const ragEnabled = dto.options?.enableRagContext === true;
+      if (ragEnabled && llmProvider() !== this.provider) {
+        throw new BadRequestException(
+          'Retrieval is not configured for the selected design provider',
+        );
+      }
+      const ragContext = ragEnabled
+        ? await this.getRagContext(requestBrief)
+        : '';
+      signal.throwIfAborted();
 
       this.traceService.appendStage(traceRunId, 'rag_context_loaded', {
-        enabled: dto.options?.enableRagContext !== false,
+        enabled: ragEnabled,
         contextLength: ragContext.length,
       });
 
-      const contextDossier = this.buildContextDossier(dto.query, ragContext);
+      let contextDossier = this.buildContextDossier(dto.query, ragContext);
       this.traceService.appendStage(traceRunId, 'context_dossier_built', {
         explicitQuestions: contextDossier.explicitQuestions.length,
         domainSignals: contextDossier.domainSignals.length,
@@ -1137,10 +383,17 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         expectations: contextDossier.expectations.length,
       });
 
+      progress({ phase: 'planning' });
       let blueprint = await this.generateBlueprint(
-        dto.query,
+        requestBrief,
         ragContext,
         contextDossier,
+        { signal },
+      );
+      contextDossier = this.buildBlueprintContextDossier(
+        dto.query,
+        blueprint,
+        ragContext,
       );
       this.traceService.appendStage(traceRunId, 'blueprint_generated', {
         actors: blueprint.actors.length,
@@ -1151,7 +404,6 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
 
       let refinementDirectives: string[] = [];
       let bestAttempt: MultiAgentAttempt | null = null;
-      let activeDesignId: string | null = null;
       const attemptHistory: Array<{
         attempt: number;
         designId: string;
@@ -1162,6 +414,8 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
       }> = [];
 
       for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+        progress({ phase: 'designing', attempt, totalAttempts });
+        const previousMutationCount = mutationCount;
         this.traceService.appendStage(traceRunId, 'attempt_started', {
           attempt,
           totalAttempts,
@@ -1180,10 +434,12 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
           accessToken,
           maxDesignerIterations,
           toolMode,
+          toolRuntime,
         );
 
         const enrichedInput = [
-          `User query: ${dto.query}`,
+          `Requirements brief: ${requestBrief}`,
+          `Maximum components: ${toolRuntime.maxComponents}. Preserve unaffected source-design requirements; latest user requirements take precedence.`,
           'Follow this architecture brief strictly:',
           planningSummary,
           refinementDirectives.length
@@ -1206,10 +462,11 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
           .filter(Boolean)
           .join('\n\n');
 
-        const result = await designerExecutor.invoke({
-          input: enrichedInput,
-          chat_history: [],
-        });
+        const result = await designerExecutor.invoke(
+          { input: enrichedInput, chat_history: [] },
+          { signal },
+        );
+        signal.throwIfAborted();
 
         this.logger.log(
           `DesignerAgent attempt ${attempt}/${totalAttempts} completed`,
@@ -1224,44 +481,36 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         this.traceService.appendStage(traceRunId, 'designer_completed', {
           attempt,
           toolCalls: replaySteps.length,
-          outputPreview: String(result.output).slice(0, 400),
         });
 
-        const designId =
-          this.extractDesignIdFromToolResults(intermediateSteps) ||
-          this.extractDesignId(String(result.output));
-
-        if (!designId) {
-          throw new Error(
-            `DesignerAgent attempt ${attempt} failed to return a design ID.`,
-          );
+        if (!activeDesignId || mutationCount === previousMutationCount) {
+          throw new Error('Designer did not confirm a saved draft');
         }
-
-        activeDesignId = designId;
+        const designId = activeDesignId;
 
         const createdDesign = await this.designToolsService.fetchDesignById(
           accessToken,
           designId,
+          toolRuntime,
         );
 
         const latestMutationInput =
           this.extractLatestMutationToolInput(intermediateSteps);
-        const designForValidation = this.hydrateDesignFromMutationInput(
-          createdDesign,
-          latestMutationInput,
-        );
+        const designForValidation = createdDesign;
 
-        // ValidatorAgent
+        progress({ phase: 'validating', attempt, totalAttempts });
         const validation = validationEnabled
           ? await this.validateDesignAgainstRequirements(
-              dto.query,
+              requestBrief,
               blueprint,
               designForValidation,
               contextDossier,
+              { signal },
+              dto.query,
             )
           : {
-              score: 100,
-              passed: true,
+              score: 0,
+              passed: false,
               missingRequirements: [],
               gaps: [],
               recommendations: ['Validation loop disabled by request options'],
@@ -1275,7 +524,7 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
           gapCount: validation.gaps.length,
         });
 
-        const reasoning = this.extractReasoningSteps(intermediateSteps);
+        const reasoning: string[] = [];
 
         const attemptResult: MultiAgentAttempt = {
           attempt,
@@ -1284,6 +533,7 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
           intermediateSteps,
           mutationInput: latestMutationInput,
           blueprint,
+          contextDossier,
           design: designForValidation,
           validation,
           reasoning,
@@ -1303,9 +553,11 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         }
 
         const thresholdMet =
-          !validationEnabled || validation.score >= validationThreshold;
+          validationEnabled &&
+          validation.passed &&
+          validation.score >= validationThreshold;
 
-        if (thresholdMet || attempt === totalAttempts) {
+        if (!validationEnabled || thresholdMet || attempt === totalAttempts) {
           this.traceService.appendStage(traceRunId, 'attempt_selected', {
             attempt,
             thresholdMet,
@@ -1314,12 +566,18 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
           break;
         }
 
-        // RefinerAgent
+        progress({
+          phase: 'refining',
+          attempt,
+          totalAttempts,
+          score: validation.score,
+        });
         refinementDirectives = await this.generateRefinementDirectives(
-          dto.query,
+          requestBrief,
           blueprint,
           validation,
           contextDossier,
+          { signal },
         );
 
         this.traceService.appendStage(traceRunId, 'refinement_generated', {
@@ -1328,10 +586,16 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         });
 
         blueprint = await this.applyRefinementToBlueprint(
-          dto.query,
+          requestBrief,
           blueprint,
           refinementDirectives,
           contextDossier,
+          { signal },
+        );
+        contextDossier = this.buildBlueprintContextDossier(
+          dto.query,
+          blueprint,
+          ragContext,
         );
 
         this.traceService.appendStage(traceRunId, 'blueprint_refined', {
@@ -1347,10 +611,22 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         );
       }
 
-      await this.promoteBestAttemptDesign(accessToken, traceRunId, bestAttempt);
+      progress({ phase: 'saving', score: bestAttempt.validation.score });
+      if (bestAttempt.attempt !== attemptHistory.at(-1)?.attempt) {
+        await this.promoteBestAttemptDesign(
+          accessToken,
+          traceRunId,
+          bestAttempt,
+          toolRuntime,
+        );
+      }
 
       const designId = bestAttempt.designId;
       const validation = bestAttempt.validation;
+      const thresholdMet =
+        validationEnabled &&
+        validation.passed &&
+        validation.score >= validationThreshold;
       const reasoning = bestAttempt.reasoning;
       const selectedBlueprint = bestAttempt.blueprint;
       const selectedDesignItems = this.readDesignItems(bestAttempt.design);
@@ -1363,9 +639,15 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
 
       // Build response
       const response: DesignResultDto = {
+        status: thresholdMet ? 'validated' : 'draft',
         designId,
-        name: this.extractDesignName(bestAttempt.output) || 'Generated Design',
-        message: 'Design created successfully',
+        name:
+          typeof bestAttempt.design.name === 'string'
+            ? bestAttempt.design.name
+            : 'Generated Design',
+        message: thresholdMet
+          ? 'Draft saved and automatic checks passed; review before use'
+          : 'Draft saved; automatic checks did not establish acceptance',
         reasoning,
         metadata: {
           componentsCount: selectedDesignItems.length,
@@ -1374,15 +656,10 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
           databaseNames,
           processingTimeMs: Date.now() - startTime,
           traceRunId,
-          templateUsed: reasoning.some(
-            (step) =>
-              step.includes('template') || step.includes('existing design'),
-          ),
           validationScore: validation.score,
           adrId: `ADR_${designId}`,
           validationThreshold,
-          thresholdMet:
-            !validationEnabled || validation.score >= validationThreshold,
+          thresholdMet,
           refinementCyclesUsed: Math.max(0, attemptHistory.length - 1),
         },
         validationDetails: {
@@ -1411,13 +688,29 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         },
       };
 
-      await this.designToolsService.attachDesignContext(accessToken, designId, {
-        traceRunId,
-        adr: adrBlob,
-        architectureBlueprint: selectedBlueprint,
-        validationReport: validation,
-        contextDossier,
-      });
+      await this.designToolsService.attachDesignContext(
+        accessToken,
+        designId,
+        {
+          generation: {
+            status: response.status,
+            ownerId: userId,
+            runId: traceRunId,
+            sourceDesignId: dto.designId,
+            validationEnabled,
+            validationThreshold,
+            validationScore: validation.score,
+            thresholdMet,
+          },
+          traceRunId,
+          adr: adrBlob,
+          architectureBlueprint: selectedBlueprint,
+          validationReport: validation,
+          contextDossier: bestAttempt.contextDossier,
+        },
+        toolRuntime,
+      );
+      signal.throwIfAborted();
 
       this.traceService.completeRun(traceRunId, {
         designId,
@@ -1425,16 +718,58 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         attempts: attemptHistory.length,
       });
 
-      this.logger.log(`Design generated successfully: ${designId}`);
+      this.logger.log(`Design generation finished: ${response.status}`);
       return response;
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error';
-      const errorStack = error instanceof Error ? error.stack : undefined;
-      this.logger.error(`Error generating design: ${errorMessage}`, errorStack);
-      this.traceService.failRun(traceRunId, errorMessage);
-      throw error;
+      await Promise.allSettled([...pendingWrites]);
+      const cancelled =
+        runtime.signal?.aborted === true || cancellation.signal.aborted;
+      if (activeDesignId) {
+        try {
+          await this.designToolsService.attachDesignContext(
+            accessToken,
+            activeDesignId,
+            {
+              generation: {
+                status: cancelled ? 'cancelled' : 'failed',
+                ownerId: userId,
+                runId: traceRunId,
+                sourceDesignId: dto.designId,
+              },
+            },
+            { ...toolRuntime, signal: undefined },
+          );
+        } catch {
+          this.logger.error(
+            'Could not persist final generation state; saved draft remains available',
+          );
+        }
+      }
+      this.logger.warn(
+        cancelled ? 'Design generation cancelled' : 'Design generation failed',
+      );
+      this.traceService.failRun(
+        traceRunId,
+        cancelled ? 'Generation cancelled' : 'Generation failed',
+        {
+          designId: activeDesignId,
+          cancelled,
+        },
+      );
+      if (error instanceof BadRequestException) throw error;
+      throw new GenerationError(cancelled, activeDesignId);
+    } finally {
+      this.activeRuns.delete(traceRunId);
     }
+  }
+
+  cancelGeneration(runId: string, userId: string): { cancelled: true } {
+    const run = this.activeRuns.get(runId);
+    if (!run || run.userId !== userId) {
+      throw new NotFoundException('Active generation not found');
+    }
+    run.controller.abort();
+    return { cancelled: true };
   }
 
   private async getRagContext(query: string): Promise<string> {
@@ -1451,12 +786,9 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
         })
         .filter(Boolean);
       return snippets.join('\n\n');
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      this.logger.warn(
-        `RAG context unavailable, proceeding without it: ${message}`,
-      );
-      return '';
+    } catch {
+      this.logger.warn('Requested retrieval context is unavailable');
+      throw new Error('Requested retrieval context is unavailable');
     }
   }
 
@@ -1464,47 +796,8 @@ Your job: Call tool → Return ID → DONE. User sees design in UI.`,
     query: string,
     ragContext: string,
     contextDossier: ArchitectureContextDossier,
+    runtime: GenerationRuntime = {},
   ): Promise<ArchitectBlueprint> {
-    const fallback: ArchitectBlueprint = {
-      actors: ['End User'],
-      functionalRequirements: ['Core request handling'],
-      nonFunctionalRequirements: ['Scalability', 'Low latency', 'Reliability'],
-      scalabilityDecisions: [
-        'Use caching for read-heavy paths',
-        'Use queue/stream for long-running operations',
-      ],
-      entities: [
-        {
-          name: 'PrimaryDomainEntity',
-          purpose: 'Core business object',
-          keyFields: ['id', 'createdAt', 'updatedAt'],
-        },
-      ],
-      apis: [
-        {
-          name: 'GetResource',
-          method: 'GET',
-          path: '/api/v1/resources/{id}',
-          purpose: 'Fetch resource details',
-          responseMetadata: {
-            requestId: 'uuid',
-            timestamp: 'iso8601',
-            latencyMs: 'number',
-          },
-        },
-      ],
-      asyncWorkflows: [
-        {
-          name: 'BackgroundProcessing',
-          trigger: 'API request accepted',
-          queueOrStream: 'message-queue',
-          consumers: ['worker-service'],
-          outcome: 'Async processing completed and user notified',
-        },
-      ],
-      recommendedDesignTypes: ['microservices', 'event-driven'],
-    };
-
     const prompt = `You are a principal system architect. Produce STRICT JSON only.
 
 Given this system design request:
@@ -1531,7 +824,7 @@ Return JSON with this exact shape:
 Rules:
 - Include actors/roles across users + internal services.
 - Include concrete functional requirements.
-- Include non-functional requirements for million+ DAU scale.
+- Ground workload and non-functional requirements in the request; do not invent million-user scale.
 - Include DB, coupling, async processing, caching/CDN/coalescing/presigned upload choices in scalabilityDecisions when applicable.
 - If the query includes explicit questions (for example "How do we ...?"), map each question theme into functionalRequirements with implementation-level detail.
 - Ensure context dossier expectations are represented concretely in requirements, APIs, entities, async workflows, or scalability decisions.
@@ -1539,7 +832,23 @@ Rules:
 - If a design type may be unsupported in renderer, still include it in recommendedDesignTypes.
 `;
 
-    return this.invokeJsonPrompt(prompt, fallback);
+    return this.invokeJsonPrompt(prompt, blueprintSchema, runtime);
+  }
+
+  private buildBlueprintContextDossier(
+    query: string,
+    blueprint: ArchitectBlueprint,
+    ragContext: string,
+  ): ArchitectureContextDossier {
+    return this.buildContextDossier(
+      [
+        query,
+        ...blueprint.functionalRequirements,
+        ...blueprint.nonFunctionalRequirements,
+        ...blueprint.scalabilityDecisions,
+      ].join('\n'),
+      ragContext,
+    );
   }
 
   private buildPlanningSummary(
@@ -1584,13 +893,8 @@ Rules:
     blueprint: ArchitectBlueprint,
     validation: DesignValidationReport,
     contextDossier: ArchitectureContextDossier,
+    runtime: GenerationRuntime = {},
   ): Promise<string[]> {
-    const fallback = [
-      'Add missing components and connections required by validator gaps.',
-      'Ensure every design item has purpose, limitations, alternatives, and scalingPlan in context.',
-      'Address missing functional requirements with explicit APIs or async workflows.',
-    ];
-
     const prompt = `You are a RefinerAgent for system design quality.
 Return STRICT JSON only as: { "directives": string[] }.
 
@@ -1605,19 +909,8 @@ ${JSON.stringify(validation)}
 Create concise, actionable directives for the next DesignerAgent attempt.
 Prioritize fixing missingRequirements and gaps first.`;
 
-    const parsed = await this.invokeJsonPrompt<{ directives?: string[] }>(
-      prompt,
-      { directives: fallback },
-    );
-
-    const directives = Array.isArray(parsed.directives)
-      ? parsed.directives.filter(
-          (directive): directive is string =>
-            typeof directive === 'string' && directive.trim().length > 0,
-        )
-      : fallback;
-
-    return directives.length > 0 ? directives : fallback;
+    return (await this.invokeJsonPrompt(prompt, refinementSchema, runtime))
+      .directives;
   }
 
   private async applyRefinementToBlueprint(
@@ -1625,6 +918,7 @@ Prioritize fixing missingRequirements and gaps first.`;
     currentBlueprint: ArchitectBlueprint,
     directives: string[],
     contextDossier: ArchitectureContextDossier,
+    runtime: GenerationRuntime = {},
   ): Promise<ArchitectBlueprint> {
     if (!directives.length) {
       return currentBlueprint;
@@ -1647,10 +941,10 @@ Rules:
 - Preserve valid existing blueprint details.
 - Update actors/requirements/entities/apis/asyncWorkflows/recommendedDesignTypes to address directives.
 - Ensure refined blueprint preserves coverage for context dossier expectations and explicit questions.
-- Keep output practical for high-scale systems and maintain consistency.
+- Keep output proportional to the requested workload and maintain consistency.
 `;
 
-    return this.invokeJsonPrompt<ArchitectBlueprint>(prompt, currentBlueprint);
+    return this.invokeJsonPrompt(prompt, blueprintSchema, runtime);
   }
 
   private async validateDesignAgainstRequirements(
@@ -1658,15 +952,9 @@ Rules:
     blueprint: ArchitectBlueprint,
     design: Record<string, unknown>,
     contextDossier: ArchitectureContextDossier,
+    runtime: GenerationRuntime = {},
+    semanticQuery = query,
   ): Promise<DesignValidationReport> {
-    const fallback: DesignValidationReport = {
-      score: 70,
-      passed: true,
-      missingRequirements: [],
-      gaps: [],
-      recommendations: [],
-    };
-
     const prompt = `You are a strict architecture validator. Return STRICT JSON only.
 
 User request: ${query}
@@ -1696,9 +984,13 @@ Rules:
 - Verify read-heavy/write-heavy DB choices, async workflows, and scale strategies where relevant.
 `;
 
-    const llmValidation = await this.invokeJsonPrompt(prompt, fallback);
+    const llmValidation = await this.invokeJsonPrompt(
+      prompt,
+      validationSchema,
+      runtime,
+    );
     return this.applyDeterministicSemanticValidation(
-      query,
+      semanticQuery,
       blueprint,
       design,
       contextDossier,
@@ -1755,6 +1047,7 @@ Rules:
       reconciledLlmValidation.score - deterministic.penalty,
     );
     const passed =
+      reconciledLlmValidation.passed &&
       deterministic.criticalIssueCount === 0 &&
       missingRequirements.length === 0 &&
       gaps.length === 0;
@@ -3351,11 +2644,19 @@ Rules:
     return itemsRaw
       .map((item) => this.toRecord(item))
       .filter((item): item is Record<string, unknown> => !!item)
-      .map((item) => ({
-        name: typeof item.name === 'string' ? item.name : 'Unknown Item',
-        type: typeof item.type === 'string' ? item.type : 'other',
-        context: item.context,
-      }));
+      .map((item) => {
+        const uidata = this.toRecord(item.uidata);
+        return {
+          name: typeof item.name === 'string' ? item.name : 'Unknown Item',
+          type:
+            typeof item.type === 'string'
+              ? item.type
+              : typeof uidata?.type === 'string'
+                ? uidata.type
+                : 'other',
+          context: item.context,
+        };
+      });
   }
 
   private readDesignConnections(
@@ -3406,17 +2707,29 @@ Rules:
     return value as Record<string, unknown>;
   }
 
-  private async invokeJsonPrompt<T>(prompt: string, fallback: T): Promise<T> {
-    try {
-      const output = await this.llm.invoke(prompt);
+  private async invokeJsonPrompt<T>(
+    prompt: string,
+    schema: z.ZodType<T>,
+    runtime: GenerationRuntime = {},
+  ): Promise<T> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      runtime.signal?.throwIfAborted();
+      const output = await this.llm.invoke(
+        attempt === 0
+          ? prompt
+          : `${prompt}\nThe previous response was invalid. Return only complete JSON matching every required field and type. No prose or markdown.`,
+        { signal: runtime.signal },
+      );
       const content = this.extractContent(output);
-      const parsed = this.parseJsonBlock<T>(content);
-      return parsed ?? fallback;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      this.logger.warn(`Structured prompt failed, using fallback: ${message}`);
-      return fallback;
+      const parsed = schema.safeParse(this.parseJsonBlock<unknown>(content));
+      if (parsed.success) return parsed.data;
+      this.logger.warn(
+        'Structured generation response failed schema validation',
+      );
     }
+    throw new Error(
+      'Model returned invalid structured output after bounded repair',
+    );
   }
 
   private extractContent(output: unknown): string {
@@ -3720,162 +3033,27 @@ Rules:
     return null;
   }
 
-  private hydrateDesignFromMutationInput(
-    design: Record<string, unknown>,
-    mutationInput: Record<string, unknown> | null,
-  ): Record<string, unknown> {
-    if (!mutationInput) {
-      return design;
-    }
-
-    const designItemsRaw: unknown[] = Array.isArray(design.items)
-      ? (design.items as unknown[])
-      : [];
-    const mutationItemsRaw: unknown[] = Array.isArray(mutationInput.items)
-      ? (mutationInput.items as unknown[])
-      : [];
-
-    const mutationItemContextByName = new Map<string, unknown>();
-    for (const item of mutationItemsRaw) {
-      const record = this.toRecord(item);
-      const name =
-        typeof record?.name === 'string' ? record.name.toLowerCase() : '';
-      if (!name) {
-        continue;
-      }
-
-      mutationItemContextByName.set(name, record?.context);
-    }
-
-    const hydratedItems = designItemsRaw.map((item) => {
-      const record = this.toRecord(item);
-      if (!record) {
-        return item;
-      }
-
-      const name =
-        typeof record.name === 'string' ? record.name.toLowerCase() : '';
-      const mutationContext = name
-        ? mutationItemContextByName.get(name)
-        : undefined;
-
-      if (
-        record.context &&
-        typeof record.context === 'object' &&
-        !Array.isArray(record.context)
-      ) {
-        return record;
-      }
-
-      if (!mutationContext) {
-        return record;
-      }
-
-      return {
-        ...record,
-        context: mutationContext,
-      };
-    });
-
-    const designConnectionsRaw: unknown[] = Array.isArray(design.connections)
-      ? (design.connections as unknown[])
-      : [];
-    const mutationConnectionsRaw: unknown[] = Array.isArray(
-      mutationInput.connections,
-    )
-      ? (mutationInput.connections as unknown[])
-      : [];
-
-    const mutationConnectionContextByKey = new Map<string, unknown>();
-    for (const connection of mutationConnectionsRaw) {
-      const record = this.toRecord(connection);
-      if (!record) {
-        continue;
-      }
-
-      const from =
-        typeof record.from === 'string' ? record.from.toLowerCase() : '';
-      const to = typeof record.to === 'string' ? record.to.toLowerCase() : '';
-      const label =
-        typeof record.label === 'string' ? record.label.toLowerCase() : '';
-      const key = `${from}|${to}|${label}`;
-      mutationConnectionContextByKey.set(key, record.context);
-    }
-
-    const hydratedConnections = designConnectionsRaw.map((connection) => {
-      const record = this.toRecord(connection);
-      if (!record) {
-        return connection;
-      }
-
-      const fromObj = this.toRecord(record.from);
-      const toObj = this.toRecord(record.to);
-      const from =
-        typeof fromObj?.name === 'string' ? fromObj.name.toLowerCase() : '';
-      const to =
-        typeof toObj?.name === 'string' ? toObj.name.toLowerCase() : '';
-      const label =
-        typeof record.name === 'string'
-          ? record.name.toLowerCase()
-          : typeof record.label === 'string'
-            ? record.label.toLowerCase()
-            : '';
-      const key = `${from}|${to}|${label}`;
-      const mutationContext = mutationConnectionContextByKey.get(key);
-
-      if (
-        record.context &&
-        typeof record.context === 'object' &&
-        !Array.isArray(record.context)
-      ) {
-        return record;
-      }
-
-      if (!mutationContext) {
-        return record;
-      }
-
-      return {
-        ...record,
-        context: mutationContext,
-      };
-    });
-
-    const validationItems =
-      mutationItemsRaw.length > 0 ? mutationItemsRaw : hydratedItems;
-    const validationConnections =
-      mutationConnectionsRaw.length > 0
-        ? mutationConnectionsRaw
-        : hydratedConnections;
-
-    return {
-      ...design,
-      items: validationItems,
-      connections: validationConnections,
-    };
-  }
-
   private async promoteBestAttemptDesign(
     accessToken: string,
     traceRunId: string,
     bestAttempt: MultiAgentAttempt,
+    runtime: DesignToolRuntime,
   ): Promise<void> {
     const updatePayload = this.buildReplayUpdatePayload(bestAttempt);
     if (!updatePayload) {
-      this.traceService.appendStage(
-        traceRunId,
-        'best_attempt_promotion_skipped',
-        {
-          reason: 'best_attempt_missing_mutation_payload',
-          attempt: bestAttempt.attempt,
-        },
+      throw new Error(
+        'Selected draft cannot be restored without a confirmed mutation payload',
       );
-      return;
     }
 
-    const updateTool =
-      this.designToolsService.getUpdateSystemDesignTool(accessToken);
-    const rawResult: unknown = await updateTool.invoke(updatePayload);
+    const updateTool = this.designToolsService.getUpdateSystemDesignTool(
+      accessToken,
+      undefined,
+      runtime,
+    );
+    const rawResult: unknown = await updateTool.invoke(updatePayload, {
+      signal: runtime.signal,
+    });
     const textResult =
       typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult);
     const parsedResult =
@@ -4036,30 +3214,17 @@ Rules:
   /**
    * Health check for agent service
    */
-  async healthCheck(): Promise<{ status: string; model: string }> {
-    try {
-      // Check if agent is initialized
-      if (!this.agentExecutor) {
-        return {
-          status: 'unhealthy - agent not initialized',
-          model: process.env.OLLAMA_MODEL || 'mistral-nemo:latest',
-        };
-      }
-
-      // Simple LLM call to verify it's working
-      await this.llm.invoke('ping');
-      return {
-        status: 'healthy',
-        model: process.env.OLLAMA_MODEL || 'mistral-nemo:latest',
-      };
-    } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : 'Unknown error';
-      this.logger.error(`Health check failed: ${errorMessage}`);
-      return {
-        status: 'unhealthy',
-        model: process.env.OLLAMA_MODEL || 'mistral-nemo:latest',
-      };
-    }
+  healthCheck(): Promise<{
+    status: string;
+    provider: string;
+    model: string;
+    inferenceVerified: boolean;
+  }> {
+    return Promise.resolve({
+      status: 'configured',
+      provider: this.provider,
+      model: this.modelName,
+      inferenceVerified: false,
+    });
   }
 }

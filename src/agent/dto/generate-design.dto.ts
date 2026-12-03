@@ -3,6 +3,15 @@ import {
   IsOptional,
   IsBoolean,
   IsNumber,
+  IsInt,
+  Min,
+  Max,
+  MaxLength,
+  MinLength,
+  IsArray,
+  ArrayMaxSize,
+  IsIn,
+  IsUUID,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -30,24 +39,28 @@ export class GenerateDesignOptionsDto {
     default: 20,
   })
   @IsOptional()
-  @IsNumber()
+  @IsInt()
+  @Min(1)
+  @Max(40)
   maxComponents?: number = 20;
 
   @ApiPropertyOptional({
     description: 'Maximum number of iterations for agent reasoning',
-    default: 10,
+    default: 4,
   })
   @IsOptional()
-  @IsNumber()
-  maxIterations?: number = 10;
+  @IsInt()
+  @Min(1)
+  @Max(8)
+  maxIterations?: number = 4;
 
   @ApiPropertyOptional({
     description: 'Enable RAG context grounding for design generation',
-    default: true,
+    default: false,
   })
   @IsOptional()
   @IsBoolean()
-  enableRagContext?: boolean = true;
+  enableRagContext?: boolean = false;
 
   @ApiPropertyOptional({
     description: 'Enable strict requirement-to-design validation loop',
@@ -63,15 +76,29 @@ export class GenerateDesignOptionsDto {
   })
   @IsOptional()
   @IsNumber()
+  @Min(0)
+  @Max(100)
   validationThreshold?: number = 85;
 
   @ApiPropertyOptional({
     description: 'Maximum Planner→Designer→Validator refinement retries',
-    default: 3,
+    default: 1,
   })
   @IsOptional()
-  @IsNumber()
-  maxRefinementCycles?: number = 3;
+  @IsInt()
+  @Min(0)
+  @Max(2)
+  maxRefinementCycles?: number = 1;
+}
+
+export class DesignHistoryMessageDto {
+  @IsIn(['user', 'assistant'])
+  role!: 'user' | 'assistant';
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(4000)
+  content!: string;
 }
 
 export class GenerateDesignDto {
@@ -81,7 +108,24 @@ export class GenerateDesignDto {
       'Design a microservices architecture for an e-commerce platform with payment processing',
   })
   @IsString()
+  @MinLength(1)
+  @MaxLength(2000)
   query: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(12)
+  @ValidateNested({ each: true })
+  @Type(() => DesignHistoryMessageDto)
+  history?: DesignHistoryMessageDto[];
+
+  @ApiPropertyOptional({
+    description:
+      'Source design to refine as a new draft, without overwriting it',
+  })
+  @IsOptional()
+  @IsUUID()
+  designId?: string;
 
   @ApiPropertyOptional({
     description: 'Options for design generation',

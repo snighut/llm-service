@@ -3,14 +3,8 @@ import { HttpService } from '@nestjs/axios';
 import { firstValueFrom } from 'rxjs';
 import { DynamicStructuredTool } from '@langchain/core/tools';
 import { z } from 'zod';
-
-interface HttpError {
-  response?: {
-    status?: number;
-    statusText?: string;
-    data?: unknown;
-  };
-}
+import type { DesignToolRuntime } from '../generation.types';
+import { graphLayout, connectionAnchors } from './graph-layout';
 
 interface DesignItem {
   id?: string;
@@ -83,6 +77,8 @@ interface CreateDesignGroup {
   x?: number;
   y?: number;
   borderColor?: string;
+  designs?: Array<{ name: string; type?: string }>;
+  context?: unknown;
 }
 
 interface CreateDesignInput {
@@ -99,6 +95,7 @@ interface UpdateDesignInput extends CreateDesignInput {
 
 interface MutationSessionGuard {
   hasMutation: boolean;
+  inFlight?: boolean;
   designId?: string;
   operation?: 'create' | 'update';
 }
@@ -142,13 +139,16 @@ export class DesignToolsService {
   constructor(private readonly httpService: HttpService) {
     this.designServiceUrl =
       process.env.DESIGN_SERVICE_URL || 'http://localhost:3001';
-    this.logger.log(`Design service URL: ${this.designServiceUrl}`);
+    this.logger.log('Design tools initialized');
   }
 
   /**
    * Tool 1: Search for existing designs in the database
    */
-  getSearchExistingDesignsTool(authToken: string): DynamicStructuredTool {
+  getSearchExistingDesignsTool(
+    authToken: string,
+    runtime?: DesignToolRuntime,
+  ): DynamicStructuredTool {
     return new DynamicStructuredTool({
       name: 'search_existing_designs',
       description:
@@ -162,11 +162,12 @@ export class DesignToolsService {
       }),
       func: async ({ query }) => {
         try {
-          this.logger.log(`Searching designs with query: ${String(query)}`);
+          this.checkCancelled(runtime);
 
           // Call design-service to search designs
           const response = await firstValueFrom(
             this.httpService.get(`${this.designServiceUrl}/api/v1/designs`, {
+              signal: runtime?.signal,
               headers: {
                 Authorization: `Bearer ${authToken}`,
               },
@@ -192,30 +193,8 @@ export class DesignToolsService {
 
           this.logger.log(`Found ${results.length} matching designs`);
           return JSON.stringify(results);
-        } catch (error) {
-          let errorMessage = 'Unknown error';
-          let errorDetails = '';
-
-          if (error instanceof Error) {
-            errorMessage = error.message;
-          }
-
-          // Capture HTTP error details
-          if (error && typeof error === 'object' && 'response' in error) {
-            const httpError = error as HttpError;
-            errorDetails = JSON.stringify({
-              status: httpError.response?.status,
-              statusText: httpError.response?.statusText,
-              data: httpError.response?.data,
-            });
-          }
-
-          const fullError = errorDetails || errorMessage;
-          this.logger.error(`Error searching designs: ${fullError}`);
-          return JSON.stringify({
-            error: 'Failed to search designs',
-            details: fullError,
-          });
+        } catch {
+          return this.toolFailure('search designs', runtime);
         }
       },
     });
@@ -224,7 +203,10 @@ export class DesignToolsService {
   /**
    * Tool 2: Get a complete design by ID (including items and connections)
    */
-  getDesignByIdTool(authToken: string): DynamicStructuredTool {
+  getDesignByIdTool(
+    authToken: string,
+    runtime?: DesignToolRuntime,
+  ): DynamicStructuredTool {
     return new DynamicStructuredTool({
       name: 'get_design_by_id',
       description:
@@ -232,14 +214,16 @@ export class DesignToolsService {
       schema: z.object({
         designId: z.string().describe('UUID of the design to fetch'),
       }),
-      func: async ({ designId }) => {
+      func: async ({ designId }: { designId: string }) => {
         try {
-          this.logger.log(`Fetching design with ID: ${designId}`);
+          this.checkCancelled(runtime);
+          this.checkDesignId(designId);
 
           const response = await firstValueFrom(
             this.httpService.get(
               `${this.designServiceUrl}/api/v1/designs/${designId}`,
               {
+                signal: runtime?.signal,
                 headers: {
                   Authorization: `Bearer ${authToken}`,
                 },
@@ -270,34 +254,10 @@ export class DesignToolsService {
               })) || [],
           };
 
-          this.logger.log(
-            `Fetched design: ${design.name} with ${result.itemsCount} items`,
-          );
+          this.logger.log(`Fetched design with ${result.itemsCount} items`);
           return JSON.stringify(result);
-        } catch (error) {
-          let errorMessage = 'Unknown error';
-          let errorDetails = '';
-
-          if (error instanceof Error) {
-            errorMessage = error.message;
-          }
-
-          // Capture HTTP error details
-          if (error && typeof error === 'object' && 'response' in error) {
-            const httpError = error as HttpError;
-            errorDetails = JSON.stringify({
-              status: httpError.response?.status,
-              statusText: httpError.response?.statusText,
-              data: httpError.response?.data,
-            });
-          }
-
-          const fullError = errorDetails || errorMessage;
-          this.logger.error(`Error fetching design: ${fullError}`);
-          return JSON.stringify({
-            error: 'Failed to fetch design',
-            details: fullError,
-          });
+        } catch {
+          return this.toolFailure('fetch design', runtime);
         }
       },
     });
@@ -309,6 +269,7 @@ export class DesignToolsService {
   getCreateSystemDesignTool(
     authToken: string,
     guard?: MutationSessionGuard,
+    runtime?: DesignToolRuntime,
   ): DynamicStructuredTool {
     return new DynamicStructuredTool({
       name: 'create_system_design',
@@ -437,6 +398,13 @@ export class DesignToolsService {
                 .describe(
                   'Border color for the group box (e.g., "#607D8B", "#FF9800")',
                 ),
+              displayName: z.string().optional(),
+              designs: z
+                .array(
+                  z.object({ name: z.string(), type: z.string().optional() }),
+                )
+                .optional(),
+              context: z.any().optional(),
             }),
           )
           .optional()
@@ -446,7 +414,13 @@ export class DesignToolsService {
       }),
       func: async (input: CreateDesignInput) => {
         const { name, description, items, connections, designGroups } = input;
+        let ownsGuard = false;
         try {
+          this.checkCancelled(runtime);
+          if (runtime?.targetDesignId) {
+            throw new Error('Create is not permitted for an existing draft');
+          }
+          this.checkComponentCount(items.length, runtime);
           if (guard?.hasMutation && guard.designId) {
             this.logger.warn(
               `Skipping duplicate create_system_design call in same attempt, reusing designId: ${guard.designId}`,
@@ -460,6 +434,11 @@ export class DesignToolsService {
                 'Design mutation already executed in this attempt. Reusing previously mutated designId.',
             });
           }
+          if (guard?.inFlight) throw new Error('Mutation already in progress');
+          if (guard) {
+            guard.inFlight = true;
+            ownsGuard = true;
+          }
 
           const connectionsArray = connections || [];
           const normalized = this.normalizeComponentNamesByType(
@@ -467,12 +446,14 @@ export class DesignToolsService {
             connectionsArray,
           );
           this.logger.log(
-            `Creating design: ${String(name)} with ${normalized.items.length} items`,
+            `Creating design with ${normalized.items.length} items`,
           );
 
           // Auto-generate layout if positions not provided
           const itemsWithLayout: LayoutItem[] = this.generateLayout(
             normalized.items,
+            normalized.connections,
+            designGroups || [],
           );
 
           const formattedConnections = this.buildFormattedConnections(
@@ -484,6 +465,7 @@ export class DesignToolsService {
             itemsWithLayout,
             formattedConnections,
           );
+          this.checkComponentCount(persistedItemsWithLayout.length, runtime);
 
           // Transform items to match design-service schema with complete uidata
           const formattedItems = persistedItemsWithLayout.map(
@@ -517,39 +499,65 @@ export class DesignToolsService {
               generatedBy: 'agent',
               timestamp: new Date().toISOString(),
               tags: this.extractTags(items),
+              ...(runtime
+                ? {
+                    generation: {
+                      status: 'draft',
+                      ...(runtime.runId !== undefined
+                        ? { runId: runtime.runId }
+                        : {}),
+                      ...(runtime.userId !== undefined
+                        ? { ownerId: runtime.userId }
+                        : {}),
+                    },
+                  }
+                : {}),
             },
             items: formattedItems,
             connections: formattedConnections,
             designGroups: formattedDesignGroups,
           };
 
-          this.logger.log(
-            `Sending payload to design-service: ${JSON.stringify(payload, null, 2)}`,
-          );
-
-          const response = await firstValueFrom(
-            this.httpService.post(
-              `${this.designServiceUrl}/api/v1/designs`,
-              payload,
-              {
-                headers: {
-                  Authorization: `Bearer ${authToken}`,
+          this.checkCancelled(runtime);
+          // A bounded mutation deliberately does not inherit the abort signal:
+          // learn and report the committed ID before honoring cancellation.
+          const createdDesign = await this.criticalWrite(async () => {
+            const response = await firstValueFrom(
+              this.httpService.post(
+                `${this.designServiceUrl}/api/v1/designs`,
+                payload,
+                {
+                  timeout: 60000,
+                  headers: {
+                    Authorization: `Bearer ${authToken}`,
+                  },
                 },
-              },
-            ),
-          );
+              ),
+            );
 
-          const createdDesign = response.data as Design;
+            const createdDesign = response.data as Design;
+            if (!createdDesign?.id)
+              throw new Error('Missing persisted design ID');
+            this.checkDesignId(createdDesign.id);
 
-          this.logger.log(
-            `Successfully created design with ID: ${createdDesign.id}`,
-          );
-
-          if (guard) {
-            guard.hasMutation = true;
-            guard.designId = createdDesign.id;
-            guard.operation = 'create';
-          }
+            if (guard) {
+              guard.hasMutation = true;
+              guard.designId = createdDesign.id;
+              guard.operation = 'create';
+            }
+            runtime?.onMutation?.({
+              designId: createdDesign.id,
+              name: createdDesign.name || String(name),
+              componentsCount:
+                createdDesign.items?.length ?? formattedItems.length,
+              connectionsCount:
+                createdDesign.connections?.length ??
+                formattedConnections.length,
+              operation: 'create',
+            });
+            return createdDesign;
+          }, runtime);
+          this.checkCancelled(runtime);
 
           return JSON.stringify({
             success: true,
@@ -558,35 +566,10 @@ export class DesignToolsService {
             itemsCount: formattedItems.length,
             connectionsCount: formattedConnections.length,
           });
-        } catch (error) {
-          let errorMessage = 'Unknown error';
-          let errorDetails = '';
-
-          if (error instanceof Error) {
-            errorMessage = error.message;
-          }
-
-          // Capture HTTP error details
-          if (error && typeof error === 'object' && 'response' in error) {
-            const httpError = error as HttpError;
-            errorDetails = JSON.stringify({
-              status: httpError.response?.status,
-              statusText: httpError.response?.statusText,
-              data: httpError.response?.data,
-            });
-          }
-
-          const fullError = errorDetails || errorMessage;
-          this.logger.error(`Error creating design: ${fullError}`);
-          this.logger.error(
-            `Payload that failed: ${JSON.stringify({ name, description, itemsCount: items.length, connectionsCount: (connections || []).length })}`,
-          );
-
-          return JSON.stringify({
-            success: false,
-            error: 'Failed to create design',
-            details: fullError,
-          });
+        } catch {
+          return this.toolFailure('create design', runtime);
+        } finally {
+          if (guard && ownsGuard) guard.inFlight = false;
         }
       },
     });
@@ -598,6 +581,7 @@ export class DesignToolsService {
   getUpdateSystemDesignTool(
     authToken: string,
     guard?: MutationSessionGuard,
+    runtime?: DesignToolRuntime,
   ): DynamicStructuredTool {
     return new DynamicStructuredTool({
       name: 'update_system_design',
@@ -725,6 +709,13 @@ export class DesignToolsService {
                 .describe(
                   'Border color for the group box (e.g., "#607D8B", "#FF9800")',
                 ),
+              displayName: z.string().optional(),
+              designs: z
+                .array(
+                  z.object({ name: z.string(), type: z.string().optional() }),
+                )
+                .optional(),
+              context: z.any().optional(),
             }),
           )
           .optional()
@@ -733,6 +724,7 @@ export class DesignToolsService {
           ),
       }),
       func: async (input: UpdateDesignInput) => {
+        let ownsGuard = false;
         const {
           designId,
           name,
@@ -742,6 +734,9 @@ export class DesignToolsService {
           designGroups,
         } = input;
         try {
+          this.checkCancelled(runtime);
+          this.checkTarget(designId, runtime);
+          this.checkComponentCount(items.length, runtime);
           if (guard?.hasMutation && guard.designId) {
             this.logger.warn(
               `Skipping duplicate update_system_design call in same attempt, reusing designId: ${guard.designId}`,
@@ -755,8 +750,17 @@ export class DesignToolsService {
                 'Design mutation already executed in this attempt. Reusing previously mutated designId.',
             });
           }
+          if (guard?.inFlight) throw new Error('Mutation already in progress');
+          if (guard) {
+            guard.inFlight = true;
+            ownsGuard = true;
+          }
 
-          const current = await this.fetchDesignById(authToken, designId);
+          const current = await this.fetchDesignById(
+            authToken,
+            designId,
+            runtime,
+          );
           const currentDesign = current as unknown as Partial<Design>;
 
           const currentItems: CreateDesignItem[] = (
@@ -889,8 +893,15 @@ export class DesignToolsService {
             `Updating design: ${designId} with ${resilientItems.length} items`,
           );
 
-          const itemsWithLayout: LayoutItem[] =
-            this.generateLayout(resilientItems);
+          const resolvedGroups = this.resolveIncomingDesignGroups(
+            designGroups,
+            currentDesign,
+          );
+          const itemsWithLayout: LayoutItem[] = this.generateLayout(
+            resilientItems,
+            connectionsArray,
+            resolvedGroups,
+          );
 
           const formattedConnections = this.buildFormattedConnections(
             connectionsArray,
@@ -901,6 +912,7 @@ export class DesignToolsService {
             itemsWithLayout,
             formattedConnections,
           );
+          this.checkComponentCount(persistedItemsWithLayout.length, runtime);
 
           const formattedItems = persistedItemsWithLayout.map(
             (item, index) => ({
@@ -917,7 +929,7 @@ export class DesignToolsService {
           );
 
           const formattedDesignGroups = this.buildDesignGroups(
-            this.resolveIncomingDesignGroups(designGroups, currentDesign),
+            resolvedGroups,
             persistedItemsWithLayout,
           );
 
@@ -947,23 +959,41 @@ export class DesignToolsService {
             designGroups: formattedDesignGroups,
           };
 
-          await firstValueFrom(
-            this.httpService.put(
-              `${this.designServiceUrl}/api/v1/designs/${designId}`,
-              payload,
-              {
-                headers: {
-                  Authorization: `Bearer ${authToken}`,
+          this.checkCancelled(runtime);
+          if (runtime) this.checkComponentCount(payload.items.length, runtime);
+          await this.criticalWrite(async () => {
+            const response = await firstValueFrom(
+              this.httpService.put(
+                `${this.designServiceUrl}/api/v1/designs/${designId}`,
+                payload,
+                {
+                  timeout: 60000,
+                  headers: {
+                    Authorization: `Bearer ${authToken}`,
+                  },
                 },
-              },
-            ),
-          );
+              ),
+            );
+            const savedDesign = response.data as Design;
+            if (!savedDesign?.id || savedDesign.id !== designId)
+              throw new Error('Missing persisted design');
 
-          if (guard) {
-            guard.hasMutation = true;
-            guard.designId = designId;
-            guard.operation = 'update';
-          }
+            if (guard) {
+              guard.hasMutation = true;
+              guard.designId = designId;
+              guard.operation = 'update';
+            }
+            runtime?.onMutation?.({
+              designId,
+              name: savedDesign.name || payload.name,
+              componentsCount:
+                savedDesign.items?.length ?? formattedItems.length,
+              connectionsCount:
+                savedDesign.connections?.length ?? formattedConnections.length,
+              operation: 'update',
+            });
+          }, runtime);
+          this.checkCancelled(runtime);
 
           return JSON.stringify({
             success: true,
@@ -973,76 +1003,45 @@ export class DesignToolsService {
             connectionsCount: formattedConnections.length,
             updated: true,
           });
-        } catch (error) {
-          let errorMessage = 'Unknown error';
-          let errorDetails = '';
-
-          if (error instanceof Error) {
-            errorMessage = error.message;
-          }
-
-          if (error && typeof error === 'object' && 'response' in error) {
-            const httpError = error as HttpError;
-            errorDetails = JSON.stringify({
-              status: httpError.response?.status,
-              statusText: httpError.response?.statusText,
-              data: httpError.response?.data,
-            });
-          }
-
-          const fullError = errorDetails || errorMessage;
-          this.logger.error(`Error updating design: ${fullError}`);
-
-          return JSON.stringify({
-            success: false,
-            error: 'Failed to update design',
-            details: fullError,
-          });
+        } catch {
+          return this.toolFailure('update design', runtime);
+        } finally {
+          if (guard && ownsGuard) guard.inFlight = false;
         }
       },
     });
   }
 
-  /**
-   * Generate layout for items if positions are not provided
-   */
-  private generateLayout(items: CreateDesignItem[]): LayoutItem[] {
-    const START_X = 100;
-    const START_Y = 100;
-    const SPACING = 50;
-    const ITEMS_PER_ROW = 3;
-
-    return items.map((item, index) => {
-      const dimensions = this.getTypeDimensions();
-      const row = Math.floor(index / ITEMS_PER_ROW);
-      const col = index % ITEMS_PER_ROW;
-
-      return {
-        name: item.name,
-        displayName: item.displayName,
-        type: item.type,
-        x:
-          item.x !== undefined
-            ? item.x
-            : START_X + col * (dimensions.width + SPACING),
-        y:
-          item.y !== undefined
-            ? item.y
-            : START_Y + row * (dimensions.height + SPACING),
-        width: dimensions.width,
-        height: dimensions.height,
-        context: item.context,
-      };
+  private generateLayout(
+    items: CreateDesignItem[],
+    connections: CreateDesignConnection[] = [],
+    groups: CreateDesignGroup[] = [],
+  ): LayoutItem[] {
+    const sized: LayoutItem[] = items.map((item) => ({
+      ...item,
+      x: 0,
+      y: 0,
+      width: this.getTypeStyles(item.type).width,
+      height: this.getTypeStyles(item.type).height,
+    }));
+    const memberships = this.groupMemberships(groups, sized);
+    const lanes = new Map<string, number>();
+    memberships.forEach((members, lane) =>
+      members.forEach((item) => lanes.set(item.name, lane)),
+    );
+    const edges = connections.flatMap((connection) => {
+      const from = this.resolveItemNameRef(connection.from, sized);
+      const to = this.resolveItemNameRef(connection.to, sized);
+      return from && to ? [{ from, to }] : [];
     });
-  }
-
-  /**
-   * Get default dimensions based on component type
-   * Using simpler dimensions that match working examples
-   */
-  private getTypeDimensions(): { width: number; height: number } {
-    // All types use text-like dimensions for better UI rendering
-    return { width: 120, height: 40 };
+    const positions = graphLayout(
+      sized.map((item) => ({
+        ...item,
+        lane: lanes.get(item.name) ?? groups.length,
+      })),
+      edges,
+    );
+    return sized.map((item) => ({ ...item, ...positions.get(item.name)! }));
   }
 
   /**
@@ -1327,9 +1326,20 @@ export class DesignToolsService {
     groups: CreateDesignGroup[],
     items: LayoutItem[],
   ): Array<Record<string, unknown>> {
+    const memberships = this.groupMemberships(groups, items);
+    let emptyGroupY =
+      items.reduce(
+        (bottom, item) => Math.max(bottom, item.y + item.height),
+        100,
+      ) + 100;
     const drafts = groups.map((group, index) => {
-      const members = this.resolveGroupMembers(group, items);
+      const members = memberships[index];
       const bounds = this.computeGroupBounds(group, members, index);
+      if (!members.length) {
+        bounds.x = 60;
+        bounds.y = emptyGroupY;
+        emptyGroupY += bounds.height + 48;
+      }
       return {
         group,
         index,
@@ -1351,6 +1361,7 @@ export class DesignToolsService {
         name: String(draft.group.name),
         displayName: String(draft.group.displayName || draft.group.name),
         description: String(draft.group.description || ''),
+        context: draft.group.context,
         uidata: {
           x: bounds.x,
           y: bounds.y,
@@ -1367,6 +1378,21 @@ export class DesignToolsService {
         })),
       };
     });
+  }
+
+  private groupMemberships(
+    groups: CreateDesignGroup[],
+    items: LayoutItem[],
+  ): LayoutItem[][] {
+    // Shared membership cannot produce disjoint enclosures; earlier groups win.
+    const assigned = new Set<string>();
+    return groups.map((group) =>
+      this.resolveGroupMembers(group, items).filter((item) => {
+        if (assigned.has(item.name)) return false;
+        assigned.add(item.name);
+        return true;
+      }),
+    );
   }
 
   private resolveDesignGroupOverlaps(
@@ -1434,6 +1460,12 @@ export class DesignToolsService {
     group: CreateDesignGroup,
     items: LayoutItem[],
   ): LayoutItem[] {
+    if (Array.isArray(group.designs)) {
+      const names = new Set(
+        group.designs.map((ref) => this.resolveItemNameRef(ref.name, items)),
+      );
+      return items.filter((item) => names.has(item.name));
+    }
     const signature = `${group.name} ${group.description || ''}`.toLowerCase();
 
     const typeMatches = (item: LayoutItem): boolean => {
@@ -1502,12 +1534,16 @@ export class DesignToolsService {
       return matched;
     }
 
-    // Fallback: include nodes close to the provided group anchor.
-    const anchorX = group.x ?? 100;
-    const anchorY = group.y ?? 50;
+    // Model coordinates are not membership evidence.
+    const tokens = this.normalizeLabel(group.name)
+      .split(' ')
+      .filter((token) => !['group', 'layer', 'tier'].includes(token));
     return items.filter(
       (item) =>
-        Math.abs(item.x - anchorX) <= 260 && Math.abs(item.y - anchorY) <= 260,
+        tokens.length > 0 &&
+        tokens.every((token) =>
+          this.normalizeLabel(item.name).split(' ').includes(token),
+        ),
     );
   }
 
@@ -1552,17 +1588,6 @@ export class DesignToolsService {
     };
   }
 
-  /**
-   * Generate connection points (alternating pattern for better visual layout)
-   */
-  private getConnectionPoint(index: number, direction: 'from' | 'to'): string {
-    const points = ['right', 'left', 'bottom', 'top'];
-    if (direction === 'from') {
-      return points[index % 2 === 0 ? 0 : 2]; // right or bottom
-    }
-    return points[index % 2 === 0 ? 1 : 3]; // left or top
-  }
-
   private buildFormattedConnections(
     connections: CreateDesignConnection[],
     items: LayoutItem[],
@@ -1574,20 +1599,18 @@ export class DesignToolsService {
       const toResolved = this.resolveItemNameRef(connection.to, items);
 
       if (!fromResolved || !toResolved) {
-        this.logger.warn(
-          `Skipping connection due to unresolved endpoint(s): from="${connection.from}" to="${connection.to}"`,
-        );
+        this.logger.warn('Skipping connection with unresolved endpoint');
         continue;
       }
 
-      const connectionIndex = result.length;
+      const fromItem = items.find((item) => item.name === fromResolved)!;
+      const toItem = items.find((item) => item.name === toResolved)!;
       result.push({
         name: String(connection.label || 'Connection'),
         connectionType: connection.connectionType || undefined,
         from: { name: fromResolved, type: 'DesignItem' },
         to: { name: toResolved, type: 'DesignItem' },
-        fromPoint: this.getConnectionPoint(connectionIndex, 'from'),
-        toPoint: this.getConnectionPoint(connectionIndex, 'to'),
+        ...connectionAnchors(fromItem, toItem),
         uidata: this.generateConnectionUIData(
           String(connection.label || 'Connection'),
           connection.connectionType,
@@ -1759,6 +1782,23 @@ export class DesignToolsService {
 
       resolved.push({
         name: groupRecord.name,
+        displayName:
+          typeof groupRecord.displayName === 'string'
+            ? groupRecord.displayName
+            : undefined,
+        context: groupRecord.context,
+        ...(Array.isArray(groupRecord.designs)
+          ? {
+              designs: groupRecord.designs.flatMap((ref: unknown) =>
+                ref &&
+                typeof ref === 'object' &&
+                'name' in ref &&
+                typeof ref.name === 'string'
+                  ? [{ name: ref.name }]
+                  : [],
+              ),
+            }
+          : {}),
         description:
           typeof groupRecord.description === 'string'
             ? groupRecord.description
@@ -1960,33 +2000,57 @@ export class DesignToolsService {
   async fetchDesignById(
     authToken: string,
     designId: string,
+    runtime?: DesignToolRuntime,
   ): Promise<Record<string, unknown>> {
-    const response = await firstValueFrom(
-      this.httpService.get(
-        `${this.designServiceUrl}/api/v1/designs/${designId}`,
-        {
-          headers: {
-            Authorization: `Bearer ${authToken}`,
+    this.checkCancelled(runtime);
+    this.checkDesignId(designId);
+    try {
+      const response = await firstValueFrom(
+        this.httpService.get(
+          `${this.designServiceUrl}/api/v1/designs/${designId}`,
+          {
+            signal: runtime?.signal,
+            headers: {
+              Authorization: `Bearer ${authToken}`,
+            },
           },
-        },
-      ),
-    );
-
-    return response.data as Record<string, unknown>;
+        ),
+      );
+      const design = response.data as Partial<Design> | null;
+      if (!design || typeof design !== 'object' || !design.id) {
+        throw new Error('Missing design');
+      }
+      this.checkCancelled(runtime);
+      return response.data as Record<string, unknown>;
+    } catch {
+      this.checkCancelled(runtime);
+      throw new Error('Failed to fetch design');
+    }
   }
 
   async attachDesignContext(
     authToken: string,
     designId: string,
     contextPatch: Record<string, unknown>,
+    runtime?: DesignToolRuntime,
   ): Promise<void> {
     try {
-      const current = await this.fetchDesignById(authToken, designId);
+      this.checkTarget(designId, runtime);
+      const current = await this.fetchDesignById(authToken, designId, runtime);
 
       const existingContext =
         current.context && typeof current.context === 'object'
           ? (current.context as Record<string, unknown>)
           : {};
+      const existingGeneration =
+        existingContext.generation &&
+        typeof existingContext.generation === 'object'
+          ? (existingContext.generation as Record<string, unknown>)
+          : undefined;
+      const generationPatch =
+        contextPatch.generation && typeof contextPatch.generation === 'object'
+          ? (contextPatch.generation as Record<string, unknown>)
+          : undefined;
 
       const name =
         typeof current.name === 'string' && current.name.length > 0
@@ -2003,6 +2067,11 @@ export class DesignToolsService {
         context: {
           ...existingContext,
           ...contextPatch,
+          ...(existingGeneration || generationPatch
+            ? {
+                generation: { ...existingGeneration, ...generationPatch },
+              }
+            : {}),
         },
         items: Array.isArray(current.items) ? current.items : [],
         connections: Array.isArray(current.connections)
@@ -2013,23 +2082,36 @@ export class DesignToolsService {
           : [],
       };
 
-      await firstValueFrom(
-        this.httpService.put(
-          `${this.designServiceUrl}/api/v1/designs/${designId}`,
-          payload,
-          {
-            headers: {
-              Authorization: `Bearer ${authToken}`,
+      this.checkCancelled(runtime);
+      await this.criticalWrite(async () => {
+        const response = await firstValueFrom(
+          this.httpService.put(
+            `${this.designServiceUrl}/api/v1/designs/${designId}`,
+            payload,
+            {
+              timeout: 60000,
+              headers: {
+                Authorization: `Bearer ${authToken}`,
+              },
             },
-          },
-        ),
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      this.logger.error(
-        `Failed to attach context for design ${designId}: ${message}`,
-      );
-      throw error;
+          ),
+        );
+        const savedDesign = response.data as Partial<Design> | null;
+        if (savedDesign?.id !== designId)
+          throw new Error('Missing persisted design');
+        runtime?.onMutation?.({
+          designId,
+          name,
+          componentsCount: payload.items.length,
+          connectionsCount: payload.connections.length,
+          operation: 'update',
+        });
+      }, runtime);
+      this.checkCancelled(runtime);
+    } catch {
+      this.checkCancelled(runtime);
+      this.logger.error('Failed to attach design context');
+      throw new Error('Failed to attach design context');
     }
   }
 
@@ -2039,24 +2121,75 @@ export class DesignToolsService {
   getAllTools(
     authToken: string,
     mode: 'create' | 'update' | 'both' = 'both',
+    runtime?: DesignToolRuntime,
   ): DynamicStructuredTool[] {
     const mutationGuard: MutationSessionGuard = {
       hasMutation: false,
     };
 
     const tools: DynamicStructuredTool[] = [
-      this.getSearchExistingDesignsTool(authToken),
-      this.getDesignByIdTool(authToken),
+      this.getSearchExistingDesignsTool(authToken, runtime),
+      this.getDesignByIdTool(authToken, runtime),
     ];
 
     if (mode !== 'update') {
-      tools.push(this.getCreateSystemDesignTool(authToken, mutationGuard));
+      tools.push(
+        this.getCreateSystemDesignTool(authToken, mutationGuard, runtime),
+      );
     }
 
     if (mode !== 'create') {
-      tools.push(this.getUpdateSystemDesignTool(authToken, mutationGuard));
+      tools.push(
+        this.getUpdateSystemDesignTool(authToken, mutationGuard, runtime),
+      );
     }
 
     return tools;
+  }
+
+  private checkCancelled(runtime?: DesignToolRuntime): void {
+    if (runtime?.signal?.aborted) {
+      const error = new Error('Design generation cancelled');
+      error.name = 'AbortError';
+      throw error;
+    }
+  }
+
+  private criticalWrite<T>(
+    write: () => Promise<T>,
+    runtime?: DesignToolRuntime,
+  ): Promise<T> {
+    const pending = write();
+    runtime?.trackWrite?.(pending);
+    return pending;
+  }
+
+  private checkDesignId(designId: string): void {
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(designId))
+      throw new Error('Invalid design ID');
+  }
+
+  private checkComponentCount(
+    count: number,
+    runtime?: DesignToolRuntime,
+  ): void {
+    const requested = runtime?.maxComponents ?? 20;
+    const limit = runtime ? Math.min(40, requested) : 200;
+    if (!Number.isInteger(limit) || limit < 1 || count < 1 || count > limit) {
+      throw new Error('Invalid generated component count');
+    }
+  }
+
+  private checkTarget(designId: string, runtime?: DesignToolRuntime): void {
+    this.checkDesignId(designId);
+    if (runtime?.targetDesignId && runtime.targetDesignId !== designId) {
+      throw new Error('Design does not match the current draft');
+    }
+  }
+
+  private toolFailure(operation: string, runtime?: DesignToolRuntime): string {
+    this.checkCancelled(runtime);
+    this.logger.warn(`Failed to ${operation}`);
+    return JSON.stringify({ success: false, error: `Failed to ${operation}` });
   }
 }

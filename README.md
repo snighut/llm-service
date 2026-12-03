@@ -18,7 +18,37 @@ The agent module enables **automated design generation** using AI reasoning and 
 - **Natural Language Input**: "Design a microservices e-commerce platform"
 - **Intelligent Reasoning**: Agent searches templates, learns patterns, plans architecture
 - **Tool Calling**: Interacts with design-service APIs to create complete designs
-- **Production Ready**: Generates components, connections, and layouts automatically
+- **Review Drafts**: Generates editable components, connections, and graph-aware layouts
+
+### Conversation-aware draft workflow
+
+The authenticated app uses `POST /api/v1/agent/generate-design/stream` for
+progress, confirmed saved-draft IDs, and a final result. The original blocking
+endpoint remains available. Optional `history` accepts up to 12 user/assistant
+messages, 4,000 characters each and 16,000 total. Optional `designId` identifies
+a source to refine **as a new draft**, never an overwrite target.
+
+Generation defaults to the local Qwen chat adapter through
+`DESIGN_LLM_PROVIDER=qwen`, independently of `LLM_PROVIDER` and the existing
+embedding collection. Configure `QWEN_BASE_URL`, `QWEN_MODEL` and the approved
+`QWEN_API_KEY` secret reference; missing local configuration fails explicitly,
+without cloud fallback. Retrieval defaults off and rejects a provider mismatch.
+
+Defaults are one refinement retry, four designer iterations per attempt, and an
+85-point acceptance threshold. `status: validated` requires both passing checks
+and the threshold; disabled or unsuccessful checks leave `status: draft`.
+Neither status establishes production readiness, and all generated records stay
+owner-only.
+
+Progress includes a `runId`. To stop, send an authenticated
+`POST /api/v1/agent/generate-design/runs/:runId/cancel` and keep reading the
+original stream until its terminal event. This preserves the confirmed draft ID
+when cancellation races a database commit. Run coordination is process-local:
+the current deployment uses one API replica; shared coordination is required
+before scaling it out.
+
+`GET /api/v1/agent/health` reports the configured provider/model and
+`inferenceVerified: false`; it is not a live inference probe.
 
 ### Quick Agent Example
 
@@ -213,11 +243,18 @@ kubectl -n production rollout restart deploy/llm-service-worker
 
 Protected endpoints require a valid Supabase JWT token in the `Authorization` header:
 
+Load `ACCESS_TOKEN` privately from an approved session or secret store. Never
+paste it into a command, shell history, or source file. These examples pass the
+header through private stdin instead of command-line arguments.
+
 ```bash
-curl -X POST http://localhost:3001/agent/generate-design \
-  -H "Authorization: Bearer YOUR_SUPABASE_JWT_TOKEN" \
+: "${ACCESS_TOKEN:?Load an access token privately first}"
+curl -X POST http://localhost:3002/api/v1/agent/generate-design \
+  --config - \
   -H "Content-Type: application/json" \
-  -d '{"query":"Design a microservices platform"}'
+  -d '{"query":"Design a microservices platform"}' <<AUTH_CONFIG
+header = "Authorization: Bearer $ACCESS_TOKEN"
+AUTH_CONFIG
 ```
 
 ### Protected Endpoints
@@ -243,19 +280,26 @@ Use this when job status shows `stale_active` (`queueStatus=active` with missing
 
 ```bash
 # 1) Recover stale-active job back to waiting
-curl -X POST http://localhost:3002/ingestion/recover/29 \
-  -H "Authorization: Bearer YOUR_SUPABASE_JWT_TOKEN"
+: "${ACCESS_TOKEN:?Load an access token privately first}"
+curl -X POST http://localhost:3002/api/v1/ingestion/recover/29 \
+  --config - <<AUTH_CONFIG
+header = "Authorization: Bearer $ACCESS_TOKEN"
+AUTH_CONFIG
 
 # 2) Check status
-curl http://localhost:3002/ingestion/status/29
+curl http://localhost:3002/api/v1/ingestion/status/29
 
 # 3) If needed, force retry (creates new job for failed/completed)
-curl -X POST http://localhost:3002/ingestion/retry/29 \
-  -H "Authorization: Bearer YOUR_SUPABASE_JWT_TOKEN"
+curl -X POST http://localhost:3002/api/v1/ingestion/retry/29 \
+  --config - <<AUTH_CONFIG
+header = "Authorization: Bearer $ACCESS_TOKEN"
+AUTH_CONFIG
 
 # 4) Last-resort reset (optionally include ?deleteObject=true&deleteVectors=true)
-curl -X DELETE "http://localhost:3002/ingestion/reset/29" \
-  -H "Authorization: Bearer YOUR_SUPABASE_JWT_TOKEN"
+curl -X DELETE "http://localhost:3002/api/v1/ingestion/reset/29" \
+  --config - <<AUTH_CONFIG
+header = "Authorization: Bearer $ACCESS_TOKEN"
+AUTH_CONFIG
 ```
 
 ### Agent Issues
