@@ -3,6 +3,75 @@ import { z } from 'zod';
 const text = z.string().trim().min(1).max(1000);
 const strings = z.array(text).max(40);
 
+export const designComponentTypeSchema = z.enum([
+  'api-gateway',
+  'microservice',
+  'database',
+  'cache',
+  'message-queue',
+  'load-balancer',
+  'storage',
+  'cdn',
+  'lambda',
+  'container',
+  'kubernetes',
+  'cloud',
+  'server',
+  'user',
+  'mobile-app',
+  'web-app',
+  'firewall',
+  'monitor',
+  'text-box',
+  'service',
+  'gateway',
+  'frontend',
+  'backend',
+  'queue',
+  'other',
+]);
+
+export function generationGraphSchema(maxComponents: number) {
+  const name = z.string().trim().min(1).max(64);
+  const clause = z.string().trim().min(1).max(120);
+  return z
+    .object({
+      name: z.string().trim().min(1).max(100),
+      description: z.string().max(280).optional(),
+      items: z
+        .array(
+          z
+            .object({
+              name,
+              type: designComponentTypeSchema,
+              context: z
+                .object({
+                  purpose: clause,
+                  limitations: clause.max(80),
+                  alternatives: clause.max(80),
+                  scalingPlan: clause,
+                })
+                .strict(),
+            })
+            .strict(),
+        )
+        .min(1)
+        .max(maxComponents),
+      connections: z
+        .array(
+          z
+            .object({
+              from: name,
+              to: name,
+              label: z.string().trim().min(1).max(80),
+            })
+            .strict(),
+        )
+        .max(maxComponents * 3),
+    })
+    .strict();
+}
+
 export const blueprintSchema = z.object({
   actors: strings.min(1),
   functionalRequirements: strings.min(1),

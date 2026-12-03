@@ -30,14 +30,14 @@ RUN npm ci --only=production --legacy-peer-deps && \
     npm cache clean --force
 
 # Copy built application from builder
-COPY --from=builder /app/dist ./dist
+COPY --from=builder --chown=1001:1001 /app/dist ./dist
 
 # Create non-root user
 RUN addgroup -g 1001 -S nodejs && \
     adduser -S nestjs -u 1001
 
 # Change ownership
-RUN chown -R nestjs:nodejs /app
+RUN chown nestjs:nodejs /app
 
 # Switch to non-root user
 USER nestjs

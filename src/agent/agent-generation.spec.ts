@@ -16,7 +16,10 @@ const mockModelInvoke = jest.fn<
 const mockDesignerInvoke = jest.fn();
 
 jest.mock('../llm/provider', () => ({
-  createChatModel: jest.fn(() => ({ invoke: mockModelInvoke })),
+  createChatModel: jest.fn(() => ({
+    invoke: mockModelInvoke,
+    bindTools: jest.fn(() => ({ invoke: mockModelInvoke })),
+  })),
   resolveTextProvider: jest.fn((provider: string) => provider),
   llmProvider: jest.fn(() => 'openai'),
 }));
@@ -147,6 +150,37 @@ describe('design generation orchestration', () => {
       validationDetails: { score: 0, passed: false },
     });
     expect(service['validateDesignAgainstRequirements']).not.toHaveBeenCalled();
+  });
+
+  it('validates architecture evidence without sending canvas metadata to the model', async () => {
+    mockModelInvoke.mockResolvedValueOnce({
+      content: JSON.stringify(validation),
+    });
+    await AgentService.prototype['validateDesignAgainstRequirements'].call(
+      service,
+      'Design a todo app',
+      blueprint,
+      {
+        ...design,
+        uidata: { canvas: 'PRIVATE_CANVAS_CANARY' },
+        thumbnail: 'PRIVATE_THUMBNAIL_CANARY',
+        items: [
+          {
+            ...design.items[0],
+            uidata: { canvas: 'PRIVATE_ITEM_CANARY' },
+            context: { purpose: 'Persist todos transactionally' },
+          },
+        ],
+        connections: [
+          { from: 'Todo API', to: 'Todo Database', label: 'Read todos' },
+        ],
+      },
+      service['buildContextDossier']('Design a todo app', ''),
+    );
+    const prompt = mockModelInvoke.mock.calls[0][0];
+    expect(prompt).toContain('Persist todos transactionally');
+    expect(prompt).toContain('Read todos');
+    expect(prompt).not.toContain('PRIVATE_');
   });
 
   it('repairs invalid planner fields using the prior response and targeted schema issues', async () => {

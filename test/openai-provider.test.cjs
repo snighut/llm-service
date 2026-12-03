@@ -73,7 +73,13 @@ test('experimental OpenAI provider handles chat and embeddings', async (t) => {
 test('real designer executor uses one mutation call and propagates failed writes', async (t) => {
   const graph = {
     name: 'Synthetic draft',
-    items: [{ name: 'Synthetic API', type: 'microservice' }],
+    items: [{
+      name: 'Synthetic API', type: 'microservice',
+      context: {
+        purpose: 'Handle synthetic requests', limitations: 'Single replica',
+        alternatives: 'Managed function', scalingPlan: 'Add replicas behind ingress',
+      },
+    }],
     connections: [],
   };
   let requests = 0;
@@ -165,6 +171,18 @@ test('real designer executor uses one mutation call and propagates failed writes
       assert.equal(writes, 1);
       assert.equal(requests - initialRequests, 1);
       assert.equal(requestBodies.at(-1).max_tokens, 8192);
+      const body = requestBodies.at(-1);
+      assert.deepEqual(body.tool_choice, {
+        type: 'function', function: { name: 'create_system_design' },
+      });
+      assert.equal(body.parallel_tool_calls, false);
+      const parameters = body.tools[0].function.parameters;
+      assert.equal(parameters.additionalProperties, false);
+      assert.equal(parameters.properties.designGroups, undefined);
+      assert.equal(parameters.properties.items.maxItems, 20);
+      assert.equal(parameters.properties.items.items.properties.x, undefined);
+      assert.equal(parameters.properties.items.items.properties.context.additionalProperties, false);
+      assert.equal(parameters.properties.items.items.properties.context.properties.purpose.maxLength, 120);
     });
   }
 });

@@ -5,6 +5,10 @@ import { DynamicStructuredTool } from '@langchain/core/tools';
 import { z } from 'zod';
 import type { DesignToolRuntime } from '../generation.types';
 import { graphLayout, connectionAnchors } from './graph-layout';
+import {
+  designComponentTypeSchema,
+  generationGraphSchema,
+} from '../generation.schemas';
 
 interface DesignItem {
   id?: string;
@@ -289,39 +293,9 @@ export class DesignToolsService {
                 .describe(
                   'Name of the component (e.g., "API Gateway", "User Service")',
                 ),
-              type: z
-                .enum([
-                  // New visual component types
-                  'api-gateway',
-                  'microservice',
-                  'database',
-                  'cache',
-                  'message-queue',
-                  'load-balancer',
-                  'storage',
-                  'cdn',
-                  'lambda',
-                  'container',
-                  'kubernetes',
-                  'cloud',
-                  'server',
-                  'user',
-                  'mobile-app',
-                  'web-app',
-                  'firewall',
-                  'monitor',
-                  'text-box',
-                  // Legacy types (still supported)
-                  'service',
-                  'gateway',
-                  'frontend',
-                  'backend',
-                  'queue',
-                  'other',
-                ])
-                .describe(
-                  'Component type: Use specific visual types like api-gateway, microservice, database, cache, message-queue, etc. for professional diagrams. Use text-box ONLY as fallback when no specific type matches. Legacy types (service, gateway, frontend, backend, queue, other) still supported.',
-                ),
+              type: designComponentTypeSchema.describe(
+                'Component type: Use specific visual types like api-gateway, microservice, database, cache, message-queue, etc. for professional diagrams. Use text-box ONLY as fallback when no specific type matches. Legacy types (service, gateway, frontend, backend, queue, other) still supported.',
+              ),
               x: z
                 .number()
                 .optional()
@@ -602,37 +576,9 @@ export class DesignToolsService {
                 .describe(
                   'Name of the component (e.g., "API Gateway", "User Service")',
                 ),
-              type: z
-                .enum([
-                  'api-gateway',
-                  'microservice',
-                  'database',
-                  'cache',
-                  'message-queue',
-                  'load-balancer',
-                  'storage',
-                  'cdn',
-                  'lambda',
-                  'container',
-                  'kubernetes',
-                  'cloud',
-                  'server',
-                  'user',
-                  'mobile-app',
-                  'web-app',
-                  'firewall',
-                  'monitor',
-                  'text-box',
-                  'service',
-                  'gateway',
-                  'frontend',
-                  'backend',
-                  'queue',
-                  'other',
-                ])
-                .describe(
-                  'Component type: Use specific visual types like api-gateway, microservice, database, cache, message-queue, etc. for professional diagrams. Use text-box ONLY as fallback when no specific type matches. Legacy types (service, gateway, frontend, backend, queue, other) still supported.',
-                ),
+              type: designComponentTypeSchema.describe(
+                'Component type: Use specific visual types like api-gateway, microservice, database, cache, message-queue, etc. for professional diagrams. Use text-box ONLY as fallback when no specific type matches. Legacy types (service, gateway, frontend, backend, queue, other) still supported.',
+              ),
               x: z
                 .number()
                 .optional()
@@ -2126,6 +2072,31 @@ export class DesignToolsService {
     const mutationGuard: MutationSessionGuard = {
       hasMutation: false,
     };
+
+    if (runtime && mode !== 'both') {
+      const mutation =
+        mode === 'create'
+          ? this.getCreateSystemDesignTool(authToken, mutationGuard, runtime)
+          : this.getUpdateSystemDesignTool(authToken, mutationGuard, runtime);
+      const graph = generationGraphSchema(runtime.maxComponents ?? 20);
+      return [
+        new DynamicStructuredTool({
+          name: mutation.name,
+          description: mutation.description,
+          schema:
+            mode === 'update'
+              ? graph.extend({ designId: z.string().uuid() })
+              : graph,
+          func: async (input): Promise<string> => {
+            const result: unknown = await mutation.invoke(input);
+            if (typeof result !== 'string') {
+              throw new Error('Design mutation returned an invalid result');
+            }
+            return result;
+          },
+        }),
+      ];
+    }
 
     const tools: DynamicStructuredTool[] =
       runtime && mode !== 'both'
