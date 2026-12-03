@@ -8,6 +8,7 @@ import { graphLayout, connectionAnchors } from './graph-layout';
 import {
   designComponentTypeSchema,
   generationGraphSchema,
+  generationMechanismsSchema,
 } from '../generation.schemas';
 
 interface DesignItem {
@@ -55,6 +56,7 @@ interface CreateDesignItem {
 
 interface EnrichedItemContext {
   purpose: string;
+  mechanisms?: string[];
   limitations: string;
   alternatives: string;
   scalingPlan: string;
@@ -1928,15 +1930,27 @@ export class DesignToolsService {
 
     const record = input as Record<string, unknown>;
 
-    const readString = (key: keyof EnrichedItemContext): string => {
+    const readString = (
+      key: keyof Omit<EnrichedItemContext, 'mechanisms'>,
+    ): string => {
       const value = record[key];
       return typeof value === 'string' && value.trim().length > 0
         ? value.trim()
         : fallback[key];
     };
 
+    let mechanisms: string[] | undefined;
+    if (record.mechanisms !== undefined) {
+      const parsed = generationMechanismsSchema.safeParse(record.mechanisms);
+      if (!parsed.success) {
+        throw new Error('Invalid component mechanisms');
+      }
+      mechanisms = parsed.data;
+    }
+
     return {
       purpose: readString('purpose'),
+      ...(mechanisms ? { mechanisms } : {}),
       limitations: readString('limitations'),
       alternatives: readString('alternatives'),
       scalingPlan: readString('scalingPlan'),
