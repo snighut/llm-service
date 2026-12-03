@@ -1,4 +1,5 @@
 import { Test } from '@nestjs/testing';
+import { Logger } from '@nestjs/common';
 import { AgentService } from './agent.service';
 import { AgentTraceService } from './agent-trace.service';
 import { DesignToolsService } from './tools/design-tools.service';
@@ -146,6 +147,48 @@ describe('design generation orchestration', () => {
       validationDetails: { score: 0, passed: false },
     });
     expect(service['validateDesignAgainstRequirements']).not.toHaveBeenCalled();
+  });
+
+  it('repairs invalid planner fields using the prior response and targeted schema issues', async () => {
+    const invalidBlueprint = { ...blueprint, actors: [] };
+    mockModelInvoke.mockResolvedValueOnce({
+      content: JSON.stringify(invalidBlueprint),
+    });
+    const result = await service.generateDesign(
+      { query: 'Design a todo app', options: { maxRefinementCycles: 0 } },
+      'synthetic-nonworking-token',
+      userId,
+    );
+    expect(result.designId).toBe(designId);
+    expect(mockModelInvoke).toHaveBeenCalledTimes(2);
+    const repairPrompt = mockModelInvoke.mock.calls[1][0];
+    expect(repairPrompt).toContain(
+      JSON.stringify({
+        previousResponse: JSON.stringify(invalidBlueprint),
+        issues: [{ code: 'too_small', path: ['actors'] }],
+      }),
+    );
+  });
+
+  it('bounds invalid structured responses without writing a draft or logging model content', async () => {
+    const privateResponse = 'SYNTHETIC_PRIVATE_RESPONSE_NOT_JSON';
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+    mockModelInvoke.mockResolvedValue({ content: privateResponse });
+    try {
+      await expect(
+        service.generateDesign(
+          { query: 'Design a synthetic system' },
+          'synthetic-nonworking-token',
+          userId,
+        ),
+      ).rejects.toBeInstanceOf(GenerationError);
+      expect(mockModelInvoke).toHaveBeenCalledTimes(2);
+      expect(mockDesignerInvoke).not.toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(privateResponse);
+      expect(JSON.stringify(warn.mock.calls)).toContain('invalid_type');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('validates the persisted graph and derives component types from stored canvas data', async () => {

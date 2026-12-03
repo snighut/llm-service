@@ -164,3 +164,62 @@ test('real designer executor uses one mutation call and propagates failed writes
     });
   }
 });
+
+test('Qwen planner sends a constrained schema and repairs the actual invalid fields', async (t) => {
+  const blueprint = {
+    actors: ['Synthetic user'],
+    functionalRequirements: ['Manage synthetic records'],
+    nonFunctionalRequirements: [],
+    scalabilityDecisions: [],
+    entities: [],
+    apis: [],
+    asyncWorkflows: [],
+    recommendedDesignTypes: ['microservice'],
+  };
+  const invalidBlueprint = { ...blueprint, actors: [] };
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    requests.push(JSON.parse(data));
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({
+      id: 'synthetic-planner',
+      object: 'chat.completion',
+      model: 'synthetic-qwen',
+      choices: [{
+        index: 0,
+        message: { role: 'assistant', content: JSON.stringify(requests.length === 1 ? invalidBlueprint : blueprint) },
+        finish_reason: 'stop',
+      }],
+    }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => {
+    server.closeAllConnections();
+    server.close(resolve);
+  }));
+  process.env.DESIGN_LLM_PROVIDER = 'qwen';
+  process.env.QWEN_API_KEY = 'synthetic-nonworking-token';
+  process.env.QWEN_BASE_URL = `http://127.0.0.1:${server.address().port}/v1`;
+  process.env.QWEN_MODEL = 'synthetic-qwen';
+  const { AgentService } = require('../dist/src/agent/agent.service');
+  const { AgentTraceService } = require('../dist/src/agent/agent-trace.service');
+  const { blueprintSchema } = require('../dist/src/agent/generation.schemas');
+  const service = new AgentService({}, {}, new AgentTraceService());
+  const result = await service.invokeJsonPrompt('Create a synthetic architecture blueprint as JSON.', blueprintSchema);
+  assert.deepEqual(result, blueprint);
+  assert.equal(requests.length, 2);
+  for (const request of requests) {
+    const format = request.response_format;
+    assert.equal(format.type, 'json_schema');
+    assert.equal(format.json_schema.strict, true);
+    assert.equal(format.json_schema.schema.properties.actors.minItems, 1);
+    assert.ok(format.json_schema.schema.required.includes('functionalRequirements'));
+  }
+  const repair = requests[1].messages.at(-1).content;
+  assert.ok(repair.includes(JSON.stringify({
+    previousResponse: JSON.stringify(invalidBlueprint),
+    issues: [{ code: 'too_small', path: ['actors'] }],
+  })));
+});
