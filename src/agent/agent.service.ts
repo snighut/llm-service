@@ -115,6 +115,7 @@ interface MultiAgentAttempt {
 export class AgentService {
   private readonly logger = new Logger(AgentService.name);
   private readonly llm: BaseChatModel;
+  private readonly designerLlm: BaseChatModel;
   private readonly provider: TextProvider;
   private readonly modelName: string;
   private readonly activeRuns = new Map<
@@ -142,6 +143,15 @@ export class AgentService {
       timeout: 300_000,
       maxRetries: 0,
     });
+    this.designerLlm =
+      this.provider === 'qwen'
+        ? createChatModel(this.provider, {
+            temperature: 0.2,
+            maxTokens: 8192,
+            timeout: 300_000,
+            maxRetries: 0,
+          })
+        : this.llm;
     this.logger.log(
       `Design agent configured: ${this.provider}/${this.modelName}`,
     );
@@ -192,7 +202,7 @@ Never describe a draft as production-ready. Never include credentials, authentic
 
       // Create the agent with tools
       const agent = createToolCallingAgent({
-        llm: this.llm,
+        llm: this.designerLlm,
         tools,
         prompt,
       });

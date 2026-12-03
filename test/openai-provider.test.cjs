@@ -77,8 +77,11 @@ test('real designer executor uses one mutation call and propagates failed writes
     connections: [],
   };
   let requests = 0;
+  const requestBodies = [];
   const server = createServer(async (request, response) => {
-    for await (const _chunk of request) {}
+    let data = '';
+    for await (const chunk of request) data += chunk;
+    requestBodies.push(JSON.parse(data));
     requests += 1;
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     response.write(`data: ${JSON.stringify({
@@ -161,6 +164,7 @@ test('real designer executor uses one mutation call and propagates failed writes
       }
       assert.equal(writes, 1);
       assert.equal(requests - initialRequests, 1);
+      assert.equal(requestBodies.at(-1).max_tokens, 8192);
     });
   }
 });
@@ -211,6 +215,7 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
   assert.deepEqual(result, blueprint);
   assert.equal(requests.length, 2);
   for (const request of requests) {
+    assert.equal(request.max_tokens, 4096);
     const format = request.response_format;
     assert.equal(format.type, 'json_schema');
     assert.equal(format.json_schema.strict, true);
