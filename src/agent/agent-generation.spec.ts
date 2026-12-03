@@ -358,4 +358,45 @@ describe('design generation orchestration', () => {
     });
     expect(() => service.cancelGeneration(runId, userId)).toThrow('not found');
   });
+
+  it('enforces its owned deadline and removes the active run when the model is waiting', async () => {
+    jest.useFakeTimers();
+    try {
+      let runId = '';
+      mockDesignerInvoke.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            toolRuntime.signal?.addEventListener(
+              'abort',
+              () => reject(new Error('synthetic deadline')),
+              { once: true },
+            );
+          }),
+      );
+      const generation = service.generateDesign(
+        { query: 'Create a synthetic architecture' },
+        'synthetic-nonworking-token',
+        userId,
+        {
+          onProgress: (event: GenerationProgress) => {
+            runId = event.runId ?? '';
+          },
+        },
+      );
+      const rejected = expect(generation).rejects.toMatchObject({
+        cancelled: false,
+      });
+      await jest.advanceTimersByTimeAsync(600_001);
+      await rejected;
+      expect(mockDesignerInvoke).toHaveBeenCalledTimes(1);
+      expect(toolRuntime.signal?.aborted).toBe(true);
+      expect(trace.getRun(runId, userId)).toMatchObject({ status: 'failed' });
+      expect(() => service.cancelGeneration(runId, userId)).toThrow(
+        'not found',
+      );
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });

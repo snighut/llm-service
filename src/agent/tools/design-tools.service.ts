@@ -2127,10 +2127,13 @@ export class DesignToolsService {
       hasMutation: false,
     };
 
-    const tools: DynamicStructuredTool[] = [
-      this.getSearchExistingDesignsTool(authToken, runtime),
-      this.getDesignByIdTool(authToken, runtime),
-    ];
+    const tools: DynamicStructuredTool[] =
+      runtime && mode !== 'both'
+        ? []
+        : [
+            this.getSearchExistingDesignsTool(authToken, runtime),
+            this.getDesignByIdTool(authToken, runtime),
+          ];
 
     if (mode !== 'update') {
       tools.push(
@@ -2190,6 +2193,7 @@ export class DesignToolsService {
   private toolFailure(operation: string, runtime?: DesignToolRuntime): string {
     this.checkCancelled(runtime);
     this.logger.warn(`Failed to ${operation}`);
+    if (runtime) throw new Error(`Failed to ${operation}`);
     return JSON.stringify({ success: false, error: `Failed to ${operation}` });
   }
 }
