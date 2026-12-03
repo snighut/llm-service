@@ -73,6 +73,25 @@ const fixture = {
   ],
 };
 
+const compactFixture = {
+  name: fixture.name,
+  items: fixture.items.map(({ name, type }) => ({
+    name,
+    type,
+    context: {
+      purpose: 'Handle the assigned responsibility',
+      limitations: 'Requires capacity planning',
+      alternatives: 'Managed equivalent',
+      scalingPlan: 'Scale the relevant workload independently',
+    },
+  })),
+  connections: fixture.connections.map(({ from, to, label }) => ({
+    from,
+    to,
+    label: label ?? 'Request or data flow',
+  })),
+};
+
 function harness() {
   const http = {
     get: jest.fn<Observable<Response>, [string, RequestOptions]>(),
@@ -223,6 +242,37 @@ describe('generated graph geometry', () => {
 });
 
 describe('generation runtime', () => {
+  it('rejects generation-only payload bloat and component-limit violations before writing', async () => {
+    const { http, service } = harness();
+    const [tool] = service.getAllTools('synthetic-token', 'create', {
+      maxComponents: 6,
+    });
+    for (const input of [
+      { ...compactFixture, designGroups: fixture.designGroups },
+      {
+        ...compactFixture,
+        items: [
+          ...compactFixture.items,
+          { ...compactFixture.items[0], name: 'Extra' },
+        ],
+      },
+      {
+        ...compactFixture,
+        items: compactFixture.items.map((item, index) =>
+          index
+            ? item
+            : {
+                ...item,
+                context: { ...item.context, purpose: 'x'.repeat(121) },
+              },
+        ),
+      },
+    ]) {
+      await expect(tool.invoke(input)).rejects.toThrow('schema');
+    }
+    expect(http.post).not.toHaveBeenCalled();
+  });
+
   it('passes abort signals only to reads; reports a committed draft before honoring cancellation', async () => {
     const { http, service } = harness();
     const abort = new AbortController();
@@ -241,7 +291,7 @@ describe('generation runtime', () => {
     });
     const pending = tools
       .find((tool) => tool.name === 'create_system_design')!
-      .invoke(fixture);
+      .invoke(compactFixture);
     // Tool invocation starts asynchronously after schema validation.
     await new Promise((resolve) => setImmediate(resolve));
     expect(http.post).toHaveBeenCalledTimes(1);

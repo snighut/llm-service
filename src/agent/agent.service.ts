@@ -12,6 +12,7 @@ import {
 import { ChatPromptTemplate } from '@langchain/core/prompts';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { toJsonSchema } from '@langchain/core/utils/json_schema';
+import type { ChatOpenAICallOptions } from '@langchain/openai';
 import { DesignToolsService } from './tools/design-tools.service';
 import { AgentToolReplayStep, AgentTraceService } from './agent-trace.service';
 import { GenerateDesignDto } from './dto/generate-design.dto';
@@ -188,6 +189,7 @@ Use precise, unique component names. Every non-legend component must participate
 Use supported visual component types from the tool schema. For an unsupported component, use text-box and explain its intended role in context.
 Include concise context on each component: purpose, limitations, alternatives, scalingPlan. Explain tradeoffs and assumptions, not hidden reasoning.
 Keep each context field to one short clause. Do not repeat the architecture brief or include full API/JSON schemas in component metadata.
+Use short component names (at most four words) and concise labels. Express each context value in at most 12 words.
 Connections must reference exact component names and have short, directional labels.
 When present, ingress flows from client through load balancing/gateway to services, not directly to databases.
 Describe persistence, cache access and asynchronous workflows accurately, only where required.
@@ -201,8 +203,28 @@ Never describe a draft as production-ready. Never include credentials, authentic
       ]);
 
       // Create the agent with tools
+      let designerModel: Parameters<typeof createToolCallingAgent>[0]['llm'] =
+        this.designerLlm;
+      if (this.provider === 'qwen' && runtime && mode !== 'both') {
+        if (!this.designerLlm.bindTools) {
+          throw new Error('The local designer requires tool binding');
+        }
+        const bindingOptions: Partial<ChatOpenAICallOptions> = {
+          tool_choice: {
+            type: 'function',
+            function: {
+              name:
+                mode === 'create'
+                  ? 'create_system_design'
+                  : 'update_system_design',
+            },
+          },
+          parallel_tool_calls: false,
+        };
+        designerModel = this.designerLlm.bindTools(tools, bindingOptions);
+      }
       const agent = createToolCallingAgent({
-        llm: this.designerLlm,
+        llm: designerModel,
         tools,
         prompt,
       });
@@ -473,7 +495,6 @@ Never describe a draft as production-ready. Never include credentials, authentic
             ? `Refinement target design ID: ${activeDesignId}\nMANDATORY FOR THIS ATTEMPT: call update_system_design with designId="${activeDesignId}" and the full updated architecture payload. Do NOT call create_system_design.`
             : 'This is the initial attempt. Create a new design with create_system_design.',
           'Hard requirements:',
-          this.formatContextChecklist(contextDossier),
           '- Select database strategy explicitly for read-heavy vs write-heavy workloads.',
           '- Prefer async workflows (queue/stream/workers/notifications) for long-running operations.',
           '- Include caching/CDN/coalescing/presigned URL strategies when relevant to latency and throughput.',
@@ -847,6 +868,8 @@ Return JSON with this exact shape:
 }
 
 Rules:
+- Be concise and avoid repeating details across sections. Omit optional API request/response objects unless needed by the user.
+- Prefer a focused set of core requirements and mechanisms over an exhaustive product feature inventory.
 - Include actors/roles across users + internal services.
 - Include concrete functional requirements.
 - Ground workload and non-functional requirements in the request; do not invent million-user scale.
@@ -991,7 +1014,12 @@ Context dossier:
 ${JSON.stringify(contextDossier)}
 
 Generated design:
-${JSON.stringify(design)}
+${JSON.stringify({
+  name: design.name,
+  description: design.description,
+  items: this.readDesignItems(design),
+  connections: this.readDesignConnections(design),
+})}
 
 Return JSON with exact shape:
 {
