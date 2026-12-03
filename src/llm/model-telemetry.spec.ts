@@ -57,6 +57,37 @@ describe('privacy-safe model usage', () => {
   });
 
   it.each([
+    ['length', 'length'],
+    ['tool_calls', 'tool_calls'],
+    ['PRIVATE_UNTRUSTED_FINISH_REASON', undefined],
+  ])(
+    'allowlists finish reason %s without logging provider content',
+    (reason, expected) => {
+      const telemetry = new ModelTelemetry('qwen', 'qwen3-vl-8b-instruct');
+      telemetry.handleChatModelStart({}, [], 'run');
+      telemetry.handleLLMEnd(
+        {
+          generations: [
+            [
+              {
+                text: 'PRIVATE_RESPONSE_CANARY',
+                generationInfo: { finish_reason: reason },
+              },
+            ],
+          ],
+        },
+        'run',
+      );
+      const fields = jest.mocked(logger.info).mock.calls[1][1];
+      if (expected) expect(fields).toHaveProperty('finish_reason', expected);
+      else expect(fields).not.toHaveProperty('finish_reason');
+      expect(JSON.stringify(jest.mocked(logger.info).mock.calls)).not.toContain(
+        'PRIVATE_',
+      );
+    },
+  );
+
+  it.each([
     undefined,
     {
       estimatedTokenUsage: {

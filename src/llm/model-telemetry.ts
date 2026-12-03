@@ -29,6 +29,21 @@ function measuredUsage(result: LLMResult) {
   return { input_tokens: input, output_tokens: output, total_tokens: total };
 }
 
+function measuredFinishReason(result: LLMResult): string | undefined {
+  const reason: unknown =
+    result.generations[0]?.[0]?.generationInfo?.finish_reason;
+  return typeof reason === 'string' &&
+    [
+      'stop',
+      'length',
+      'tool_calls',
+      'function_call',
+      'content_filter',
+    ].includes(reason)
+    ? reason
+    : undefined;
+}
+
 export class ModelTelemetry extends BaseCallbackHandler {
   name = 'privacy-safe-model-usage';
   private readonly runs = new Map<string, Run>();
@@ -74,7 +89,12 @@ export class ModelTelemetry extends BaseCallbackHandler {
   }
 
   handleLLMEnd(result: LLMResult, runId: string) {
-    this.finish(runId, 'success', measuredUsage(result));
+    this.finish(
+      runId,
+      'success',
+      measuredUsage(result),
+      measuredFinishReason(result),
+    );
   }
 
   handleLLMError(_error: unknown, runId: string) {
@@ -85,6 +105,7 @@ export class ModelTelemetry extends BaseCallbackHandler {
     runId: string,
     outcome: 'success' | 'error' | 'incomplete',
     usage?: ReturnType<typeof measuredUsage>,
+    finishReason?: string,
   ) {
     const run = this.runs.get(runId);
     if (!run) return;
@@ -102,6 +123,7 @@ export class ModelTelemetry extends BaseCallbackHandler {
         ? { first_token_ms: Math.round(run.firstToken - run.started) }
         : {}),
       usage_reported: usage !== undefined,
+      ...(finishReason ? { finish_reason: finishReason } : {}),
       ...usage,
       ...(usage && now > run.started
         ? {
