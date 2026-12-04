@@ -1780,13 +1780,7 @@ Rules:
         return false;
       }
 
-      const context = this.toRecord(item.context);
-      const contextText = context
-        ? Object.values(context)
-            .filter((value): value is string => typeof value === 'string')
-            .join(' ')
-            .toLowerCase()
-        : '';
+      const contextText = this.readItemContextText(item.context).toLowerCase();
       const composite = `${item.name.toLowerCase()} ${contextText}`;
 
       return Array.from(entitySignals).some((signal) =>
@@ -1849,20 +1843,28 @@ Rules:
     };
   }
 
+  private readItemContextText(input: unknown): string {
+    const context = this.toRecord(input);
+    if (!context) return '';
+    return Object.entries(context)
+      .flatMap(([key, value]) => {
+        if (typeof value === 'string') return [value];
+        return key === 'mechanisms' && Array.isArray(value)
+          ? value.filter((entry): entry is string => typeof entry === 'string')
+          : [];
+      })
+      .join(' ');
+  }
+
   private buildDesignSemanticCorpus(
     items: Array<{ name: string; type: string; context?: unknown }>,
     connections: Array<{ from?: string; to?: string; label: string }>,
   ): string {
     const itemText = items
-      .map((item) => {
-        const context = this.toRecord(item.context);
-        const contextText = context
-          ? Object.values(context)
-              .filter((value): value is string => typeof value === 'string')
-              .join(' ')
-          : '';
-        return `${item.name} ${item.type} ${contextText}`;
-      })
+      .map(
+        (item) =>
+          `${item.name} ${item.type} ${this.readItemContextText(item.context)}`,
+      )
       .join(' ');
 
     const connectionText = connections
@@ -2072,15 +2074,10 @@ Rules:
     let criticalIssueCount = 0;
 
     const itemCorpus = items
-      .map((item) => {
-        const context = this.toRecord(item.context);
-        const contextText = context
-          ? Object.values(context)
-              .filter((value): value is string => typeof value === 'string')
-              .join(' ')
-          : '';
-        return `${item.name} ${item.type} ${contextText}`;
-      })
+      .map(
+        (item) =>
+          `${item.name} ${item.type} ${this.readItemContextText(item.context)}`,
+      )
       .join(' ')
       .toLowerCase();
 
