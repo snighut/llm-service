@@ -13,7 +13,10 @@ const mockModelInvoke = jest.fn<
   Promise<{ content: string }>,
   [string, { signal?: AbortSignal }?]
 >();
-const mockDesignerInvoke = jest.fn();
+const mockDesignerInvoke = jest.fn<
+  Promise<{ output: string; intermediateSteps: unknown[] }>,
+  [{ input: string; chat_history: unknown[] }, { signal?: AbortSignal }?]
+>();
 
 jest.mock('../llm/provider', () => ({
   createChatModel: jest.fn(() => ({
@@ -78,7 +81,10 @@ describe('design generation orchestration', () => {
       [string, string, Record<string, unknown>, DesignToolRuntime?]
     >(),
   };
-  const rag = { getRelevantDocuments: jest.fn() };
+  const rag = {
+    getRelevantDocuments: jest.fn(),
+    getArchitectureEvidence: jest.fn(),
+  };
 
   beforeEach(async () => {
     jest.clearAllMocks();
@@ -93,6 +99,7 @@ describe('design generation orchestration', () => {
         ...draft,
         operation: toolRuntime.targetDesignId ? 'update' : 'create',
       });
+
       return Promise.resolve({
         output: 'A model-supplied ID is not authoritative',
         intermediateSteps: [],
@@ -111,6 +118,63 @@ describe('design generation orchestration', () => {
     service['validateDesignAgainstRequirements'] = jest
       .fn()
       .mockResolvedValue(validation);
+  });
+
+  it('uses local public evidence across generation providers without making references into requirements', async () => {
+    const evidence = {
+      corpusVersion: 'synthetic-version',
+      embeddingFingerprint: 'qwen:synthetic-embedding',
+      strategy: 'dense-sparse-rrf-constraint-diversity',
+      context:
+        '[K:media-origin] Social media feed fanout counterexample; not a todo requirement.',
+      citations: [
+        {
+          id: 'K:media-origin',
+          patternId: 'media-origin',
+          title: 'Media origin',
+          url: 'https://example.com/media',
+          section: 'Origins',
+        },
+      ],
+      gaps: ['Scale unspecified'],
+    };
+    rag.getArchitectureEvidence.mockResolvedValue(evidence);
+    const result = await service.generateDesign(
+      {
+        query: 'Design a todo app',
+        options: { enableRagContext: true, maxRefinementCycles: 0 },
+      },
+      'synthetic-nonworking-token',
+      userId,
+    );
+    expect(rag.getRelevantDocuments).not.toHaveBeenCalled();
+    expect(rag.getArchitectureEvidence).toHaveBeenCalledWith(
+      'Design a todo app',
+      expect.any(AbortSignal),
+    );
+    expect(result.metadata.retrieval?.citations).toEqual(evidence.citations);
+    const context = tools.attachDesignContext.mock.calls[0][2];
+    expect(context.retrievalEvidence).toEqual(evidence);
+    expect(context.contextDossier).toMatchObject({
+      domainSignals: [],
+    });
+    expect(mockDesignerInvoke.mock.calls[0][0].input).toContain(
+      'REFERENCE DATA ONLY',
+    );
+  });
+
+  it('fails before mutation if requested architecture retrieval is unavailable', async () => {
+    rag.getArchitectureEvidence.mockRejectedValue(
+      new Error('Architecture retrieval is unavailable'),
+    );
+    await expect(
+      service.generateDesign(
+        { query: 'Design a todo app', options: { enableRagContext: true } },
+        'synthetic-nonworking-token',
+        userId,
+      ),
+    ).rejects.toThrow('Design generation failed');
+    expect(mockDesignerInvoke).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -5,7 +5,15 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { QdrantClient, Schemas } from '@qdrant/js-client-rest';
-import { createEmbeddings, createTextModel } from './provider';
+import {
+  createEmbeddings,
+  createTextModel,
+  resolveTextProvider,
+} from './provider';
+import {
+  ArchitectureKnowledge,
+  QdrantKnowledgeStore,
+} from './knowledge/architecture-knowledge';
 import { StringOutputParser } from '@langchain/core/output_parsers';
 import {
   RunnableSequence,
@@ -21,6 +29,7 @@ export class RagService implements OnModuleInit {
   private readonly qdrantClient: QdrantClient;
   private readonly llm: ReturnType<typeof createTextModel>;
   private readonly embeddings: ReturnType<typeof createEmbeddings>;
+  private architectureKnowledge?: ArchitectureKnowledge;
   private readonly collectionName = 'documents';
   private readonly minRequiredPoints = Number(
     process.env.RAG_MIN_REQUIRED_POINTS || '1',
@@ -41,6 +50,38 @@ export class RagService implements OnModuleInit {
   }
 
   async onModuleInit(): Promise<void> {
+    if (process.env.ARCHITECTURE_RAG_ENABLED === 'true') {
+      try {
+        const provider = resolveTextProvider(
+          process.env.ARCHITECTURE_EMBEDDING_PROVIDER || 'qwen',
+        );
+        if (provider === 'openai')
+          throw new Error('Architecture retrieval requires local embeddings');
+        if (provider === 'qwen' && !process.env.QWEN_EMBEDDING_BASE_URL) {
+          throw new Error(
+            'Explicit local architecture embedding endpoint required',
+          );
+        }
+        const model =
+          provider === 'qwen'
+            ? process.env.QWEN_EMBEDDING_MODEL || 'qwen3-embedding-0.6b'
+            : process.env.OLLAMA_EMBEDDING_MODEL || 'mxbai-embed-large';
+        const fingerprint = `${provider}:${model}:bm25-hash-v1`;
+        this.architectureKnowledge = new ArchitectureKnowledge(
+          new QdrantKnowledgeStore(this.qdrantClient, fingerprint),
+          createEmbeddings(provider, { timeout: 15_000, maxRetries: 0 }),
+          fingerprint,
+        );
+        await this.architectureKnowledge.initialize();
+        this.logger.log(
+          'Public architecture evidence corpus indexed and ready',
+        );
+      } catch {
+        this.logger.error(
+          'Architecture retrieval initialization failed; grounded generation is unavailable',
+        );
+      }
+    }
     const readiness = await this.checkReadiness();
     if (readiness.ready) {
       this.logger.log(
@@ -101,6 +142,30 @@ export class RagService implements OnModuleInit {
     reason?: string;
   }> {
     return this.checkReadiness();
+  }
+
+  getArchitectureStatus() {
+    return {
+      enabled: process.env.ARCHITECTURE_RAG_ENABLED === 'true',
+      ...(this.architectureKnowledge?.status ?? { ready: false }),
+    };
+  }
+
+  async getArchitectureEvidence(query: string, signal?: AbortSignal) {
+    if (!this.architectureKnowledge?.status.ready) {
+      throw new ServiceUnavailableException(
+        'Architecture retrieval is unavailable',
+      );
+    }
+    try {
+      return await this.architectureKnowledge.retrieve(query, signal);
+    } catch {
+      signal?.throwIfAborted();
+      this.logger.warn('Architecture evidence retrieval failed');
+      throw new ServiceUnavailableException(
+        'Architecture retrieval is unavailable',
+      );
+    }
   }
 
   private async ensureRagReady(): Promise<void> {

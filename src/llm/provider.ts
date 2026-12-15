@@ -93,8 +93,14 @@ export function createTextModel(
   });
 }
 
-export function createEmbeddings() {
-  const provider = llmProvider();
+export function createEmbeddings(
+  provider: TextProvider = llmProvider(),
+  options: Pick<ModelOptions, 'timeout' | 'maxRetries'> = {},
+) {
+  resolveTextProvider(provider);
+  if (provider === 'qwen' && !process.env.QWEN_EMBEDDING_BASE_URL) {
+    throw new Error('QWEN_EMBEDDING_BASE_URL is required for Qwen embeddings');
+  }
   if (provider === 'openai' || provider === 'qwen') {
     const isQwen = provider === 'qwen';
     return new OpenAIEmbeddings({
@@ -102,6 +108,7 @@ export function createEmbeddings() {
         ? process.env.QWEN_EMBEDDING_MODEL || 'qwen3-embedding-0.6b'
         : process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small',
       apiKey: isQwen ? process.env.QWEN_API_KEY : process.env.OPENAI_API_KEY,
+      ...options,
       ...(isQwen && process.env.QWEN_EMBEDDING_BASE_URL
         ? {
             configuration: {

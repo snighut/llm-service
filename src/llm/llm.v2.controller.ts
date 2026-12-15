@@ -33,6 +33,18 @@ export class LlmV2Controller {
     private readonly logger: LoggerService,
   ) {}
 
+  @Get('architecture-retrieval/status')
+  @ApiOperation({
+    summary:
+      'Public architecture evidence readiness (separate from uploaded documents)',
+  })
+  architectureRetrievalStatus(@Res() res: Response) {
+    const status = this.ragService.getArchitectureStatus();
+    return res
+      .status(status.ready ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE)
+      .json(status);
+  }
+
   @Get('health')
   @ApiOperation({ summary: 'Health check endpoint' })
   @ApiResponse({ status: 200, description: 'Service is healthy' })

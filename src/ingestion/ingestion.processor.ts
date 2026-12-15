@@ -13,6 +13,7 @@ import { v4 as uuidv4 } from 'uuid';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
+import { structureAwareChunks } from './structure-chunks';
 
 interface PdfJobData {
   objectKey: string;
@@ -153,13 +154,7 @@ export class IngestionProcessor extends WorkerHost {
       this.logger.log(`Loaded ${docs.length} pages from PDF`);
 
       this.logger.log(`Chunking PDF: ${docs.length} pages`);
-      const splitter = new RecursiveCharacterTextSplitter({
-        chunkSize: 400,
-        chunkOverlap: 60,
-      });
-      const chunks: DocChunk[] = (await splitter.splitDocuments(
-        docs,
-      )) as DocChunk[];
+      const chunks: DocChunk[] = structureAwareChunks(docs, fileHash);
       this.logger.log(`Created ${chunks.length} initial chunks`);
 
       // Clean up temp file
@@ -436,8 +431,9 @@ export class IngestionProcessor extends WorkerHost {
         continue;
       }
 
+      const chunkId: unknown = chunks[i].metadata.chunk_id;
       pointsBatch.push({
-        id: uuidv4(),
+        id: typeof chunkId === 'string' ? chunkId : uuidv4(),
         vector: embedding,
         payload: {
           page_content: chunks[i].pageContent,
@@ -448,6 +444,11 @@ export class IngestionProcessor extends WorkerHost {
           page_number: (chunks[i].metadata?.loc?.pageNumber as number) ?? 0,
           r2_object_key: objectKey,
           ingested_at: new Date().toISOString(),
+          parent_id: chunks[i].metadata.parent_id,
+          parent_content: chunks[i].metadata.parent_content,
+          section_heading: chunks[i].metadata.section_heading,
+          chunker_version: chunks[i].metadata.chunker_version,
+          embedding_provider: this.embeddingProvider,
         },
       });
 
