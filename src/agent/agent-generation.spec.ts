@@ -443,6 +443,35 @@ describe('design generation orchestration', () => {
     },
   );
 
+  it('retains the confirmed expanded repair snapshot rather than replaying a partial patch as a full design', () => {
+    const expanded = {
+      designId,
+      name: 'Repaired draft',
+      items: [{ name: 'Audit API', type: 'microservice' }],
+      connections: [],
+    };
+    expect(
+      service['extractLatestMutationToolInput']([
+        {
+          action: {
+            tool: 'update_system_design',
+            toolInput: {
+              designId,
+              upsertItems: [],
+              removeItems: [],
+              addConnections: [],
+              removeConnections: [],
+            },
+          },
+          observation: JSON.stringify({
+            success: true,
+            appliedGraph: expanded,
+          }),
+        },
+      ]),
+    ).toEqual(expanded);
+  });
+
   it('refines the graph against the original blueprint without another planner call', async () => {
     tools.fetchDesignById.mockResolvedValue({
       ...design,
@@ -458,6 +487,7 @@ describe('design generation orchestration', () => {
       ],
       context: { ownerId: 'PRIVATE_REFINEMENT_OWNER_CANARY' },
     });
+
     mockModelInvoke.mockResolvedValueOnce({
       content: JSON.stringify(blueprint),
     });

@@ -4,6 +4,7 @@ import {
   corpusChunks,
   KnowledgeStore,
   sparseVector,
+  queryFacets,
 } from './architecture-knowledge';
 
 describe('source-backed architecture knowledge', () => {
@@ -203,5 +204,71 @@ describe('source-backed architecture knowledge', () => {
     ]);
     expect(evidence.context).toContain('process-local');
     expect(evidence.context).toContain('Write-through');
+  });
+
+  it('retrieves domain-specific failure mechanisms without mixing payment, browser and game responsibilities', () => {
+    const candidates = hits([
+      'provider-idempotency',
+      'payment-reconciliation',
+      'conditional-inventory',
+      'versioned-saves',
+      'resumable-assets',
+      'worker-rendering',
+      'client-reconciliation',
+      'entity-interpolation',
+    ]);
+    const cases = [
+      {
+        query:
+          'Checkout limited stock with a payment timeout, duplicated callbacks and refund cancellation',
+        expected: [
+          'provider-idempotency',
+          'payment-reconciliation',
+          'conditional-inventory',
+        ],
+        forbidden: [
+          'client-reconciliation',
+          'entity-interpolation',
+          'worker-rendering',
+        ],
+      },
+      {
+        query:
+          'Image editor autosave revision conflict in two tabs, large resumable uploads and undo rendering',
+        expected: ['versioned-saves', 'resumable-assets', 'worker-rendering'],
+        forbidden: [
+          'provider-idempotency',
+          'payment-reconciliation',
+          'client-reconciliation',
+        ],
+      },
+      {
+        query:
+          'Multiplayer arena with snapshots, prediction, interpolation and authoritative tick reconciliation',
+        expected: ['client-reconciliation', 'entity-interpolation'],
+        forbidden: [
+          'provider-idempotency',
+          'payment-reconciliation',
+          'worker-rendering',
+        ],
+      },
+    ];
+    for (const test of cases) {
+      const evidence = buildEvidence(test.query, [candidates], fingerprint);
+      const ids = evidence.citations.map((citation) => citation.patternId);
+      expect(ids).toEqual(expect.arrayContaining(test.expected));
+      for (const id of test.forbidden) expect(ids).not.toContain(id);
+      expect(evidence.context.length).toBeLessThanOrEqual(7200);
+    }
+  });
+
+  it('keeps image-origin retrieval alongside export-worker recovery instead of an exclusive async facet', () => {
+    const facets = queryFacets(
+      'Image editor upload and export worker crash recovery',
+    );
+    expect(facets.join(' ')).toContain('object storage origin CDN');
+    expect(facets.join(' ')).toContain('revision version conditional saves');
+    expect(facets.join(' ')).toContain('outbox CDC');
+    expect(facets.length).toBeLessThanOrEqual(4);
   });
 });

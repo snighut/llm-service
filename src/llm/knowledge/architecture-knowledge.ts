@@ -241,6 +241,23 @@ function workload(query: string): ArchitecturePattern['scale'] {
 
 export function queryFacets(query: string): string[] {
   const facets = [query.slice(0, 4000)];
+  if (/\b(checkout|payments?|refunds?|inventory|stock)\b/i.test(query)) {
+    facets.push(
+      'conditional inventory reservation stock concurrency payment idempotency uncertain timeout webhook callback ordering reconciliation refund cancellation',
+    );
+  }
+  if (
+    /\b(editor|autosave|layers|undo|canvas|conflicting saves)\b/i.test(query)
+  ) {
+    facets.push(
+      'editor document revision version conditional saves conflict tabs undo bitmap offscreen worker rendering resumable multipart assets export',
+    );
+  }
+  if (/\b(multiplayer|gaming|arena|matchmaking|game)\b/i.test(query)) {
+    facets.push(
+      'authoritative multiplayer game simulation tick snapshots prediction reconciliation interpolation reconnect idempotent progression result publication',
+    );
+  }
   if (/\b(twitter|instagram|social|feed|timeline|follow)/i.test(query)) {
     facets.push(
       'follower following graph home feed timeline read hydration pagination high-follower fanout',
@@ -250,10 +267,11 @@ export function queryFacets(query: string): string[] {
     facets.push(
       'atomic durable event publication outbox CDC idempotent retry worker backpressure',
     );
-  } else if (/\b(media|image|video|upload)/i.test(query)) {
+  }
+  if (/\b(media|image|video|upload)/i.test(query)) {
     facets.push('authorized upload object storage origin CDN media processing');
   }
-  return facets.slice(0, 3);
+  return facets.slice(0, 4);
 }
 
 export function buildEvidence(
@@ -274,6 +292,28 @@ export function buildEvidence(
     });
   }
   const allowed = ARCHITECTURE_PATTERNS.filter((card) => {
+    if (
+      ['provider-idempotency', 'payment-reconciliation'].includes(card.id) &&
+      !/\b(payments?|checkout|billing|refunds?|charg\w*|webhooks?|callbacks?)\b/i.test(
+        query,
+      )
+    )
+      return false;
+    if (
+      card.id === 'conditional-inventory' &&
+      !/\b(inventory|stock|reservations?|checkout|overselling)\b/i.test(query)
+    )
+      return false;
+    if (
+      ['client-reconciliation', 'entity-interpolation'].includes(card.id) &&
+      !/\b(multiplayer|gaming|arena|matchmaking|game)\b/i.test(query)
+    )
+      return false;
+    if (
+      card.id === 'worker-rendering' &&
+      !/\b(editor|canvas|offscreen|images?|bitmaps?|render\w*)\b/i.test(query)
+    )
+      return false;
     if (
       ['social-graph', 'pull-feed', 'hybrid-feed'].includes(card.id) &&
       !/\b(twitter|instagram|social|feed|timeline|follow)/i.test(query)

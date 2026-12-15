@@ -57,7 +57,15 @@ export function generationGraphSchema(maxComponents: number) {
           z
             .object({
               name,
-              type: designComponentTypeSchema,
+              type: designComponentTypeSchema.exclude([
+                'service',
+                'gateway',
+                'frontend',
+                'backend',
+                'queue',
+                'other',
+                'text-box',
+              ]),
               context: z
                 .object({
                   purpose: clause,
@@ -83,6 +91,19 @@ export function generationGraphSchema(maxComponents: number) {
             .strict(),
         )
         .max(maxComponents * 3),
+    })
+    .strict();
+}
+
+export function generationRepairSchema(maxComponents: number) {
+  const graph = generationGraphSchema(maxComponents);
+  return z
+    .object({
+      designId: z.string().uuid(),
+      upsertItems: z.array(graph.shape.items.element).max(maxComponents),
+      removeItems: z.array(z.string().trim().min(1).max(64)).max(maxComponents),
+      addConnections: graph.shape.connections,
+      removeConnections: graph.shape.connections,
     })
     .strict();
 }

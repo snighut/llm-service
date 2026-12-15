@@ -19,7 +19,7 @@ const computeTypes = new Set([
   'container',
 ]);
 const readOperation =
-  /read|fetch|retrieve|load|query|lookup|hydrate|select|miss|merge|following|followers|authoritative/i;
+  /read|fetch|retrieve|load|query|lookup|hydrate|select|poll|scan|enumerate|miss|merge|following|followers|authoritative/i;
 const persistentRead =
   /\b(cache[- ]aside|materializ\w*|projection|authoritative|hydrat\w*|catalog|products?|timeline|feeds?|posts?|tweets?|profiles?|documents?|revisions?|orders?|payments?|inventory)\b/i;
 
@@ -36,6 +36,10 @@ export function evaluateFlowTopology(
     );
   const target = (edge: FlowEdge) => names.get(edge.to?.toLowerCase() ?? '');
   const compute = (node: FlowNode) => computeTypes.has(node.type.toLowerCase());
+  const description = (node: FlowNode) =>
+    `${node.name} ${JSON.stringify(node.context ?? {})}`;
+  const broker = (node: FlowNode) =>
+    ['queue', 'message-queue'].includes(node.type.toLowerCase());
   const reachable = (
     start: FlowNode,
     destination: (node: FlowNode) => boolean,
@@ -56,6 +60,100 @@ export function evaluateFlowTopology(
     return false;
   };
   for (const node of nodes) {
+    if (node.type.toLowerCase() === 'cdn') {
+      const assetStore = (candidate: FlowNode) =>
+        candidate.type.toLowerCase() === 'storage' ||
+        (candidate.type.toLowerCase() === 'database' &&
+          /\b(assets?|blobs?|binary|objects?|images?)\b/i.test(
+            description(candidate),
+          ));
+      const originResponse = edges.some(
+        (edge) =>
+          edge.to?.toLowerCase() === node.name.toLowerCase() &&
+          /origin|fetch|serve|deliver|response|bytes/i.test(edge.label) &&
+          nodes.some(
+            (source) =>
+              source.name.toLowerCase() === edge.from?.toLowerCase() &&
+              assetStore(source),
+          ),
+      );
+      if (!reachable(node, assetStore, true) && !originResponse) {
+        issues.push(
+          `${node.name} claims asset delivery without an actual object/asset origin path. A CDN is not the authoritative upload store; show its origin fetch or origin-response path.`,
+        );
+      }
+    }
+    const writesDatabase = outgoing(node).some(
+      (edge) =>
+        target(edge)?.type.toLowerCase() === 'database' &&
+        /write|persist|commit|insert|update|store|atomic|append|save/i.test(
+          edge.label,
+        ),
+    );
+    if (
+      compute(node) &&
+      writesDatabase &&
+      /\boutbox\b/i.test(description(node))
+    ) {
+      const sources = outgoing(node)
+        .filter((edge) => {
+          const store = target(edge);
+          return (
+            store?.type.toLowerCase() === 'database' &&
+            /write|persist|commit|insert|update|store|atomic|append|save/i.test(
+              edge.label,
+            ) &&
+            ((/\boutbox\b/i.test(edge.label) &&
+              /\b(atomic|atomically|transaction|and|with)\b/i.test(
+                edge.label,
+              )) ||
+              (/\boutbox\b/i.test(description(store)) &&
+                /\b(authoritative|business)\b/i.test(description(store))))
+          );
+        })
+        .map(target)
+        .filter((store): store is FlowNode => !!store);
+      if (!sources.length) {
+        issues.push(
+          `${node.name} claims an outbox but lacks a directed business-record + outbox write to the same authoritative database transaction. A separate event-log database does not establish atomic publication.`,
+        );
+      } else {
+        const published = sources.every(
+          (store) =>
+            nodes.some(
+              (relay) =>
+                compute(relay) &&
+                outgoing(relay).some(
+                  (edge) =>
+                    target(edge) === store &&
+                    readOperation.test(edge.label) &&
+                    /\boutbox\b/i.test(`${edge.label} ${description(relay)}`),
+                ) &&
+                outgoing(relay).some((edge) => {
+                  const destination = target(edge);
+                  return destination && broker(destination);
+                }),
+            ) ||
+            outgoing(store).some((edge) => {
+              const destination = target(edge);
+              return (
+                /cdc|change.?stream/i.test(edge.label) &&
+                destination &&
+                (broker(destination) ||
+                  (compute(destination) &&
+                    outgoing(destination).some((next) => {
+                      const end = target(next);
+                      return end && broker(end);
+                    })))
+              );
+            }),
+        );
+        if (!published)
+          issues.push(
+            `${node.name} has an outbox write but no actual relay read + broker publication (or committed CDC path) from that same store.`,
+          );
+      }
+    }
     if (
       compute(node) &&
       outgoing(node).some((edge) => {
@@ -94,8 +192,6 @@ export function evaluateFlowTopology(
   )
     return issues;
 
-  const description = (node: FlowNode) =>
-    `${node.name} ${JSON.stringify(node.context ?? {})}`;
   const readers = nodes.filter(
     (node) =>
       compute(node) &&

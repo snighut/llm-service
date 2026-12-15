@@ -183,7 +183,7 @@ Call the allowed mutation tool exactly once per attempt, then return only its co
 
 Keep the architecture proportional to the requested workload. Do not invent traffic targets or add infrastructure merely to increase component count.
 Use precise, unique component names. Every non-legend component must participate in a meaningful connection.
-Use supported visual component types from the tool schema. For an unsupported component, use text-box and explain its intended role in context.
+Use supported visual component types from the tool schema. Represent unfamiliar compute responsibilities with an appropriate service/container type; never use a text annotation as a deployed component.
 Include concise context on each component: purpose, limitations, alternatives, scalingPlan. Explain tradeoffs and assumptions, not hidden reasoning.
 Keep purpose, limitations, alternatives and scalingPlan to short clauses. In mechanisms, state the actual algorithms, keys, consistency or failure handling needed to fulfill this component's requirements.
 Use short component names (at most four words) and concise labels. Never replace a required mechanism with a generic statement such as "handle requests" or "scale with traffic".
@@ -194,7 +194,7 @@ Prefer one client node unless separate client flows matter. Keep rate limiting a
 Show durable business writes before publishing their events, and explicit broker-to-worker consumption. A CDN serves stored assets; it is not an application-event consumer.
 For asynchronous database changes, name the durable publication mechanism and consumer retry/deduplication behavior. An uncoordinated database-plus-broker dual write is not durable publication.
 Show the authoritative store for each core entity, who writes it, and how reads reach it after cache misses. Put essential query keys, visibility rules and ordering in mechanisms.
-In refinement, repair the supplied saved graph and failed checks. Preserve correct paths; replace misleading nodes or metadata rather than reproducing the same generic graph.
+${runtime?.repairOnly ? 'Send only changed/new components and added/removed connections using the repair tool schema. Do not retransmit unchanged components.' : 'Use the allowed mutation schema; preserve correct paths when refining a design.'} Replace misleading nodes or metadata rather than reproducing the same generic graph.
 Use workload-specific scaling mechanisms. Do not assign server autoscaling groups to clients or managed object storage, or invent storage consistency guarantees.
 Connections must reference exact component names and have short, directional labels.
 When present, ingress flows from client through load balancing/gateway to services, not directly to databases.
@@ -495,7 +495,7 @@ Never describe a draft as production-ready. Never include credentials, authentic
           accessToken,
           maxDesignerIterations,
           toolMode,
-          toolRuntime,
+          currentAttempt ? { ...toolRuntime, repairOnly: true } : toolRuntime,
         );
 
         const enrichedInput = [
@@ -513,16 +513,16 @@ Never describe a draft as production-ready. Never include credentials, authentic
             ? `Refiner directives for this attempt:\n- ${refinementDirectives.join('\n- ')}`
             : '',
           activeDesignId
-            ? `Refinement target design ID: ${activeDesignId}\nMANDATORY FOR THIS ATTEMPT: call update_system_design with designId="${activeDesignId}" and the full updated architecture payload. Do NOT call create_system_design.`
+            ? `Refinement target design ID: ${activeDesignId}\nMANDATORY FOR THIS ATTEMPT: call update_system_design with designId="${activeDesignId}" and only targeted repair operations. Preserve unaffected components/edges automatically; do NOT retransmit the full graph or call create_system_design.`
             : 'This is the initial attempt. Create a new design with create_system_design.',
           'Hard requirements:',
-          '- Select database strategy explicitly for read-heavy vs write-heavy workloads.',
-          '- Prefer async workflows (queue/stream/workers/notifications) for long-running operations.',
+          '- Choose database ownership and access paths for the stated workload; label unspecified scale as an assumption.',
+          '- Use async workflows only when independent or long-running work requires them. Business data and its outbox must share an actual atomic commit boundary.',
           '- Include caching/CDN/coalescing/presigned URL strategies when relevant to latency and throughput.',
           '- If the query asks explicit architecture questions, answer each with concrete mechanisms represented in components, connections, and context.',
           '- Ensure each generated item has context: purpose, limitations, alternatives, scalingPlan.',
           '- Use precise naming by type: keep "Service" suffix for compute/business services only; name data-plane nodes as Database/Storage/Cache/Queue/CDN/Telemetry (not "... Service").',
-          '- Ingress direction is mandatory: client -> load balancer -> API gateway -> services. Never create API Gateway -> Load Balancer request routing.',
+          '- Ingress flows from client through any justified optional edge/gateway to owning services. Do not add a load balancer or separate auth gateway without a requirement.',
           '- Do not leave orphan components: every non-legend item must have at least one incoming or outgoing connection, or be removed.',
         ]
           .filter(Boolean)
@@ -3184,6 +3184,20 @@ Rules:
       }
 
       const toolInput = action.toolInput;
+      if (
+        action.tool === 'update_system_design' &&
+        typeof stepObj.observation === 'string' &&
+        stepObj.observation.includes('"appliedGraph"')
+      ) {
+        const observed = this.parseJsonBlock<Record<string, unknown>>(
+          stepObj.observation,
+        );
+        const applied =
+          observed?.success === true ? observed.appliedGraph : undefined;
+        if (applied && typeof applied === 'object' && !Array.isArray(applied)) {
+          return applied as Record<string, unknown>;
+        }
+      }
       return toolInput && typeof toolInput === 'object'
         ? (toolInput as Record<string, unknown>)
         : null;

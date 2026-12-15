@@ -8,8 +8,10 @@ import { graphLayout, connectionAnchors } from './graph-layout';
 import {
   designComponentTypeSchema,
   generationGraphSchema,
+  generationRepairSchema,
   generationMechanismsSchema,
 } from '../generation.schemas';
+import { applyGenerationRepair, projectRepairBase } from '../generation-repair';
 
 interface DesignItem {
   id?: string;
@@ -784,9 +786,11 @@ export class DesignToolsService {
             Math.ceil(currentItems.length * 0.6),
           );
           const shouldPreserveCurrentShape =
-            (currentItems.length >= 6 &&
+            !(runtime?.repairOnly || runtime?.runId) &&
+            ((currentItems.length >= 6 &&
               normalizedIncoming.items.length < itemShrinkThreshold) ||
-            (currentConnections.length >= 4 && incomingConnectionsCount === 0);
+              (currentConnections.length >= 4 &&
+                incomingConnectionsCount === 0));
 
           if (shouldPreserveCurrentShape) {
             const incomingItemNames = new Set(
@@ -2181,6 +2185,65 @@ export class DesignToolsService {
           ? this.getCreateSystemDesignTool(authToken, mutationGuard, runtime)
           : this.getUpdateSystemDesignTool(authToken, mutationGuard, runtime);
       const graph = generationGraphSchema(runtime.maxComponents ?? 20);
+      if (mode === 'update' && runtime.repairOnly) {
+        let committedGraph:
+          | ReturnType<typeof applyGenerationRepair>
+          | undefined;
+        return [
+          new DynamicStructuredTool({
+            name: mutation.name,
+            description:
+              'Repair only the owned draft: upsert changed/new components, remove incorrect components/connections, add missing connections. Omit unchanged components and connections. Supply empty arrays for unused operations.',
+            schema: generationRepairSchema(runtime.maxComponents ?? 20),
+            func: async (
+              input: z.infer<ReturnType<typeof generationRepairSchema>>,
+            ): Promise<string> => {
+              this.checkCancelled(runtime);
+              if (
+                !runtime.targetDesignId ||
+                input.designId !== runtime.targetDesignId
+              ) {
+                throw new Error('Repair target does not match the owned draft');
+              }
+              const saved = await this.fetchDesignById(
+                authToken,
+                input.designId,
+                runtime,
+              );
+              const limit = runtime.maxComponents ?? 20;
+              const expanded = {
+                ...applyGenerationRepair(
+                  projectRepairBase(saved, limit),
+                  input,
+                  limit,
+                ),
+                designId: input.designId,
+              };
+              const raw: unknown = await mutation.invoke(expanded);
+              if (typeof raw !== 'string')
+                throw new Error('Repair mutation returned an invalid result');
+              const outcome: unknown = JSON.parse(raw);
+              if (
+                !outcome ||
+                typeof outcome !== 'object' ||
+                !('success' in outcome) ||
+                outcome.success !== true
+              )
+                return raw;
+              if (!('reused' in outcome) || !outcome.reused)
+                committedGraph = expanded;
+              if (!committedGraph)
+                throw new Error(
+                  'Repair replay lacks a confirmed architecture snapshot',
+                );
+              return JSON.stringify({
+                ...outcome,
+                appliedGraph: committedGraph,
+              });
+            },
+          }),
+        ];
+      }
       return [
         new DynamicStructuredTool({
           name: mutation.name,
