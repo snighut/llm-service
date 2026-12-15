@@ -333,10 +333,12 @@ describe('generation runtime', () => {
       .invoke(compactFixture);
     const created = http.post.mock.calls[0][1];
     const designId = '45dbe659-62db-491c-b3be-b92fe25cb22b';
-    http.get.mockReturnValue(of({ data: { ...created, id: designId } }));
-    http.put.mockImplementation((_url, payload) =>
-      of({ data: { ...payload, id: designId } }),
-    );
+    let persisted = { ...created, id: designId };
+    http.get.mockImplementation(() => of({ data: persisted }));
+    http.put.mockImplementation((_url, payload) => {
+      persisted = { ...payload, id: designId };
+      return of({ data: persisted });
+    });
     const [repair] = service.getAllTools('synthetic-token', 'update', {
       maxComponents: 6,
       targetDesignId: designId,
@@ -363,6 +365,7 @@ describe('generation runtime', () => {
       'SQL',
     ]);
     assertGeometry(updated);
+    const readsBeforeReplay = http.get.mock.calls.length;
     const replay: unknown = await repair.invoke(patch);
     const reused = JSON.parse(replay as string) as {
       reused: boolean;
@@ -370,6 +373,7 @@ describe('generation runtime', () => {
     };
     expect(reused.reused).toBe(true);
     expect(reused.appliedGraph).toEqual(outcome.appliedGraph);
+    expect(http.get).toHaveBeenCalledTimes(readsBeforeReplay);
     expect(http.put).toHaveBeenCalledTimes(1);
     const requestsBeforeWrongTarget = http.get.mock.calls.length;
     await expect(

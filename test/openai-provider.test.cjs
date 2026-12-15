@@ -83,6 +83,8 @@ test('real designer executor uses one mutation call and propagates failed writes
     }],
     connections: [],
   };
+  let toolName = 'create_system_design';
+  let toolArguments = graph;
   let requests = 0;
   const requestBodies = [];
   const server = createServer(async (request, response) => {
@@ -104,8 +106,8 @@ test('real designer executor uses one mutation call and propagates failed writes
             id: 'synthetic-call',
             type: 'function',
             function: {
-              name: 'create_system_design',
-              arguments: JSON.stringify(graph),
+              name: toolName,
+              arguments: JSON.stringify(toolArguments),
             },
           }],
         },
@@ -187,6 +189,64 @@ test('real designer executor uses one mutation call and propagates failed writes
       assert.equal(parameters.properties.items.items.properties.context.properties.purpose.maxLength, 120);
     });
   }
+
+  await t.test('real repair binding preserves pre-write rejection details and then applies a valid bounded patch once', async () => {
+    const { GenerationRepairError } = require('../dist/src/agent/generation-repair');
+    const designId = '3b4df01e-a701-48bd-8f71-c87f9d73594b';
+    const context = graph.items[0].context;
+    let saved = {
+      id: designId, name: graph.name,
+      items: [
+        { name: 'Synthetic API', uidata: { type: 'microservice' }, context },
+        { name: 'Records', uidata: { type: 'database' }, context },
+        { name: 'Old Cache', uidata: { type: 'cache' }, context },
+      ],
+      connections: [
+        { from: { name: 'Synthetic API' }, to: { name: 'Records' }, name: 'Read records' },
+      ],
+    };
+    let writes = 0;
+    const tools = new DesignToolsService({
+      get() { return of({ data: saved }); },
+      put(_url, payload) {
+        writes++;
+        saved = { ...payload, id: designId };
+        return of({ data: saved });
+      },
+    });
+    const service = new AgentService(tools, {}, new AgentTraceService());
+    const executor = service.createAgentExecutor('synthetic-nonworking-token', 4, 'update', {
+      runId: 'synthetic-repair-run', userId: 'synthetic-user',
+      maxComponents: 3, targetDesignId: designId, repairOnly: true,
+    });
+    toolName = 'update_system_design';
+    toolArguments = {
+      designId, upsertItems: [{ name: 'Assets', type: 'storage', context }],
+      removeItems: [], removeConnections: [],
+      addConnections: [{ from: 'Synthetic API', to: 'Records', label: 'Read records' }],
+    };
+    await assert.rejects(
+      executor.invoke({ input: 'Repair the synthetic draft.', chat_history: [] }),
+      error => error instanceof GenerationRepairError &&
+        error.issueCodes.includes('duplicate_connection') &&
+        error.issueCodes.includes('component_limit'),
+    );
+    assert.equal(writes, 0);
+    toolArguments = {
+      ...toolArguments, removeItems: ['Old Cache'],
+      addConnections: [{ from: 'Synthetic API', to: 'Assets', label: 'Read authorized assets' }],
+    };
+    const result = await executor.invoke({ input: 'Correct the rejected repair.', chat_history: [] });
+    assert.equal(writes, 1);
+    assert.equal(saved.items.length, 3);
+    assert.equal(saved.items.some(item => item.name === 'Old Cache'), false);
+    assert.equal(JSON.parse(result.intermediateSteps[0].observation).appliedGraph.items.length, 3);
+    const body = requestBodies.at(-1);
+    assert.equal(body.tool_choice.function.name, 'update_system_design');
+    assert.equal(body.parallel_tool_calls, false);
+    assert.equal(body.tools[0].function.parameters.properties.items, undefined);
+    assert.equal(body.tools[0].function.parameters.properties.upsertItems.maxItems, 3);
+  });
 });
 
 test('Qwen planner sends a constrained schema and repairs the actual invalid fields', async (t) => {

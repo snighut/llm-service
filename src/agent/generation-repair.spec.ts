@@ -1,4 +1,8 @@
-import { applyGenerationRepair, projectRepairBase } from './generation-repair';
+import {
+  applyGenerationRepair,
+  GenerationRepairError,
+  projectRepairBase,
+} from './generation-repair';
 import {
   generationGraphSchema,
   generationRepairSchema,
@@ -79,11 +83,40 @@ describe('bounded generation repairs', () => {
       },
       { ...empty, removeItems: ['Revisions'], upsertItems: [base.items[1]] },
       { ...empty, upsertItems: [base.items[0], base.items[0]] },
+      { ...empty, upsertItems: [base.items[0]] },
       { ...empty, upsertItems: [{ ...base.items[0], name: 'Extra API' }] },
     ];
     for (const patch of invalid) {
       expect(() => applyGenerationRepair(base, patch, 3)).toThrow();
     }
+  });
+
+  it('reports duplicate connections and final component overflow together before any mutation', () => {
+    let rejected: unknown;
+    try {
+      applyGenerationRepair(
+        base,
+        {
+          ...empty,
+          upsertItems: [
+            { ...base.items[0], name: 'Asset Storage', type: 'storage' },
+          ],
+          addConnections: [base.connections[0]],
+        },
+        3,
+      );
+    } catch (error) {
+      rejected = error;
+    }
+    expect(rejected).toBeInstanceOf(GenerationRepairError);
+    expect(rejected).toMatchObject({
+      issueCodes: ['duplicate_connection', 'component_limit'],
+    });
+    expect((rejected as GenerationRepairError).message).toContain(
+      '4 components',
+    );
+    expect(base.items).toHaveLength(3);
+    expect(base.connections).toHaveLength(2);
   });
 
   it('removes exact labeled operations without deleting another read/write path between the same endpoints', () => {
