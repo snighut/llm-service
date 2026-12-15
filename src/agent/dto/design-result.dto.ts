@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import type { ArchitectureEvidence } from '../../llm/knowledge/architecture-knowledge';
 
 export class ValidationAttemptSummaryDto {
   @ApiProperty({ description: 'Attempt index (1-based)' })
@@ -55,6 +56,14 @@ export class ValidationDetailsDto {
 }
 
 export class DesignResultMetadataDto {
+  @ApiPropertyOptional({
+    description: 'Retrieved reference provenance, not proof of implementation',
+  })
+  retrieval?: Pick<
+    ArchitectureEvidence,
+    'corpusVersion' | 'strategy' | 'citations' | 'gaps'
+  >;
+
   @ApiProperty({ description: 'Number of components created' })
   componentsCount!: number;
 

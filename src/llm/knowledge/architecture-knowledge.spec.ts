@@ -1,0 +1,152 @@
+import {
+  ArchitectureKnowledge,
+  buildEvidence,
+  corpusChunks,
+  KnowledgeStore,
+  sparseVector,
+} from './architecture-knowledge';
+
+describe('source-backed architecture knowledge', () => {
+  const fingerprint = 'qwen:synthetic-model:bm25-v1';
+  const hits = (ids: string[]) => ids.map((cardId) => ({ cardId, score: 0.5 }));
+
+  it('seeds deterministic section IDs once and retries an interrupted index without duplicates', async () => {
+    const indexed = new Set<string>();
+    const store: KnowledgeStore = {
+      prepare: jest.fn().mockResolvedValue(undefined),
+      count: jest.fn(() => Promise.resolve(indexed.size)),
+      upsert: jest.fn((chunks) => {
+        chunks.forEach((chunk) => indexed.add(chunk.id));
+        return Promise.resolve();
+      }),
+      search: jest.fn().mockResolvedValue([]),
+    };
+    const embeddings = {
+      embedQuery: jest.fn().mockResolvedValue([1, 0]),
+      embedDocuments: jest.fn((texts: string[]) =>
+        Promise.resolve(texts.map(() => [1, 0])),
+      ),
+    };
+    const knowledge = new ArchitectureKnowledge(store, embeddings, fingerprint);
+    await expect(knowledge.retrieve('query')).rejects.toThrow('not ready');
+    await knowledge.initialize();
+    expect(indexed.size).toBe(corpusChunks().length);
+    expect(new Set(corpusChunks().map((chunk) => chunk.id)).size).toBe(
+      corpusChunks().length,
+    );
+    jest.mocked(store.upsert).mockClear();
+    await knowledge.initialize();
+    expect(store.upsert).not.toHaveBeenCalled();
+    indexed.delete([...indexed][0]);
+    await knowledge.initialize();
+    expect(indexed.size).toBe(corpusChunks().length);
+  });
+
+  it('fails readiness on embedding dimension changes or incomplete persistence', async () => {
+    const store: KnowledgeStore = {
+      prepare: jest.fn().mockRejectedValue(new Error('dimension mismatch')),
+      count: jest.fn().mockResolvedValue(0),
+      upsert: jest.fn(),
+      search: jest.fn(),
+    };
+    const embeddings = {
+      embedQuery: () => Promise.resolve([1, 0]),
+      embedDocuments: () => Promise.resolve([[1]]),
+    };
+    const knowledge = new ArchitectureKnowledge(store, embeddings, fingerprint);
+    await expect(knowledge.initialize()).rejects.toThrow('dimension mismatch');
+    expect(knowledge.status.ready).toBe(false);
+    jest.mocked(store.prepare).mockResolvedValue(undefined);
+    await expect(knowledge.initialize()).rejects.toThrow(
+      'Invalid architecture embeddings',
+    );
+    expect(knowledge.status.ready).toBe(false);
+  });
+
+  it('excludes scale-incompatible and unrelated examples and expands causal prerequisites', () => {
+    const small = buildEvidence(
+      'Small social feed prototype without queues',
+      [
+        hits([
+          'hybrid-feed',
+          'pull-feed',
+          'durable-publication',
+          'social-graph',
+        ]),
+      ],
+      fingerprint,
+    );
+    const ids = small.citations.map((citation) => citation.patternId);
+    expect(ids).toContain('pull-feed');
+    expect(ids).toContain('stable-pagination');
+    expect(ids).not.toContain('hybrid-feed');
+    expect(ids).not.toContain('durable-publication');
+    const unrelated = buildEvidence(
+      'Inventory checkout',
+      [
+        hits([
+          'hybrid-feed',
+          'social-graph',
+          'media-origin',
+          'durable-publication',
+        ]),
+      ],
+      fingerprint,
+    );
+    expect(unrelated.citations.map((citation) => citation.patternId)).toEqual([
+      'durable-publication',
+      'idempotent-consumers',
+    ]);
+  });
+
+  it('hydrates complete explanatory parents, bounds evidence and rejects unknown/private IDs', () => {
+    const evidence = buildEvidence(
+      'Large social feed for millions of users',
+      [
+        hits([
+          'hybrid-feed',
+          'durable-publication',
+          'social-graph',
+          'private-upload',
+          'unreviewed-pattern',
+          'cache-aside',
+        ]),
+      ],
+      fingerprint,
+    );
+    expect(evidence.context.length).toBeLessThanOrEqual(7200);
+    expect(evidence.citations.length).toBeLessThanOrEqual(6);
+    expect(evidence.context).toContain('Causal guidance:');
+    expect(evidence.context).toContain('Tradeoff:');
+    expect(evidence.context).toContain('Avoid:');
+    expect(
+      evidence.citations.every((citation) =>
+        evidence.context.includes(`[${citation.id}]`),
+      ),
+    ).toBe(true);
+    expect(
+      evidence.citations.some((citation) =>
+        /private|unreviewed/.test(citation.patternId),
+      ),
+    ).toBe(false);
+    expect(evidence.gaps.join(' ')).toContain('not measured causal proof');
+  });
+
+  it('reports an evidence gap rather than inventing support and builds bounded lexical vectors', () => {
+    const evidence = buildEvidence(
+      'Unknown quantum workload',
+      [[]],
+      fingerprint,
+    );
+    expect(evidence.citations).toEqual([]);
+    expect(evidence.gaps.join(' ')).toContain('No applicable');
+    const vector = sparseVector('outbox outbox atomic publication');
+    expect(vector.indices).toEqual(
+      [...new Set(vector.indices)].sort((a, b) => a - b),
+    );
+    expect(vector.indices).toHaveLength(3);
+    expect(
+      vector.values.every((value) => Number.isFinite(value) && value > 0),
+    ).toBe(true);
+  });
+});
