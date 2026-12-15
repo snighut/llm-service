@@ -65,7 +65,7 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
       'A committed business write must reliably trigger downstream asynchronous work.',
     mechanism:
       'Commit the business record and an outbox record atomically; a relay or CDC publishes committed events. Use stable event IDs.',
-    flow: 'Writer -> authoritative database (business row + outbox transaction); outbox relay/CDC -> broker -> consumers.',
+    flow: 'Writer -> authoritative database (business row + outbox transaction); relay -> database (read committed outbox) or database -> CDC; relay/CDC -> broker; broker -> consumers.',
     failure:
       'Independent database and broker writes can leave a committed record without its event, or publish an event for an aborted write.',
     intervention:
@@ -208,7 +208,7 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
       'Read-heavy follower feeds have skewed follower counts and expensive push-to-every-follower writes.',
     mechanism:
       'Materialize bounded post-ID feeds for ordinary authors; pull/merge high-degree authors on read. Hydrate from authoritative posts and enforce visibility before returning.',
-    flow: 'Committed post event -> fanout workers -> graph owner (followers) -> bounded feed cache; timeline -> feed IDs + post owner (hydrate/high-degree merge).',
+    flow: 'Broker -> fanout workers (committed post event); workers -> graph owner (enumerate followers); workers -> feed cache (bounded ID writes); timeline -> cache (read IDs); timeline -> post owner/store (hydrate/high-degree merge).',
     failure:
       'Large follower counts amplify writes and queue lag; copied post bodies and stale feeds can retain deleted or now-private content.',
     intervention:
@@ -243,7 +243,7 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
       'Users upload media that must be authorized, processed when needed and delivered efficiently.',
     mechanism:
       'An authorized service grants a scoped upload; object storage holds assets. Scan/transcode before publishing approved object references; apply access policy to delivery.',
-    flow: 'Client -> object storage (scoped upload); storage event -> media worker -> approved objects; CDN -> object origin (miss); CDN -> client (asset).',
+    flow: 'Client -> object storage (scoped upload); storage -> media worker (object event); worker -> storage (approved assets); CDN -> object storage (origin fetch); storage -> CDN (origin response); CDN -> client (asset).',
     failure:
       'Publishing unapproved assets or broadly reusable upload grants can bypass content/access policy.',
     intervention:
@@ -289,6 +289,114 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
       title: 'OWASP API Security: Broken Object Level Authorization',
       url: 'https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/',
       section: 'Prevention and object authorization',
+    },
+  },
+  {
+    id: 'projection-hydration',
+    title: 'Disposable query projections and authoritative hydration',
+    tags: [
+      'projection',
+      'hydration',
+      'materialized',
+      'derived',
+      'search',
+      'ids',
+    ],
+    scale: 'any',
+    conditions:
+      'A read model stores derived IDs or denormalized results rather than the complete authoritative record.',
+    mechanism:
+      'Maintain projections from committed changes. Read bounded candidates, then fetch current authoritative records and apply current access/deletion rules before returning them.',
+    flow: 'Committed source changes -> projection maintainer -> derived read model; query service -> projection (IDs); query service -> owning service/store (hydrate and filter).',
+    failure:
+      'An ID-only projection cannot return complete records; stale projections can retain removed or no-longer-visible candidates.',
+    intervention:
+      'Make query-to-authority hydration explicit, rebuild projections from durable sources, and define invalidation and lag behavior.',
+    tradeoff:
+      'Faster candidate selection adds update/rebuild work and eventual consistency; hydration adds a bounded authoritative read.',
+    counterexample:
+      'A cache/index node and a hydration claim in prose do not implement a missing read edge.',
+    dependencies: ['object-authorization'],
+    source: {
+      title: 'Azure Architecture Center: Materialized View',
+      url: 'https://learn.microsoft.com/en-us/azure/architecture/patterns/materialized-view',
+      section:
+        'Disposable read models, maintenance and source-store consistency',
+    },
+  },
+  {
+    id: 'query-shaped-indexes',
+    title: 'Indexes designed for actual predicates and ordering',
+    tags: ['index', 'indexes', 'sql', 'postgresql', 'predicate', 'btree'],
+    scale: 'any',
+    conditions:
+      'A relational read path repeatedly filters and orders data by multiple keys.',
+    mechanism:
+      'Choose a multicolumn index whose leading keys match selective equality predicates and whose following keys support the required range/order. Validate the actual plan and write cost.',
+    flow: 'Owning read service -> bounded predicate/order query -> matching database index -> requested rows.',
+    failure:
+      'An index with the wrong leading columns can still scan too much data; adding indexes increases write and storage costs.',
+    intervention:
+      'Design from access patterns, inspect query plans and realistic data distributions, and retain only justified indexes.',
+    tradeoff:
+      'One index rarely optimizes every access pattern; reverse lookups may require a separate index.',
+    counterexample:
+      'Saying use PostgreSQL or add an index does not specify the keys needed for a particular lookup.',
+    dependencies: [],
+    source: {
+      title: 'PostgreSQL 17: Multicolumn Indexes',
+      url: 'https://www.postgresql.org/docs/17/indexes-multicolumn.html',
+      section: 'Leading-column constraints and index selection',
+    },
+  },
+  {
+    id: 'request-coalescing',
+    title: 'Keyed in-flight request coalescing for cold misses',
+    tags: ['singleflight', 'coalescing', 'stampede', 'cold', 'misses'],
+    scale: 'any',
+    conditions:
+      'Concurrent callers can request the same expensive uncached value.',
+    mechanism:
+      'Use a key-scoped in-flight operation so concurrent callers share its result. Bound waiters and downstream concurrency; account separately for callers in other processes.',
+    flow: 'Concurrent same-key misses -> in-flight coordinator -> one loader -> authoritative store; completed result -> waiting callers and cache.',
+    failure:
+      'Cache-aside alone permits every cold miss to hit the database; a process-local coordinator does not deduplicate across replicas.',
+    intervention:
+      'Coalesce same-key work, use deadlines and bounded concurrency, and choose cross-replica coordination only when justified.',
+    tradeoff:
+      'Callers share loader latency/errors; different keys still require an overall load budget.',
+    counterexample:
+      'Write-through caching and TTLs alone do not suppress concurrent cold reads.',
+    dependencies: ['cache-aside'],
+    source: {
+      title: 'Go x/sync/singleflight documentation',
+      url: 'https://pkg.go.dev/golang.org/x/sync/singleflight',
+      section: 'Group.Do keyed duplicate-call suppression',
+    },
+  },
+  {
+    id: 'overload-admission',
+    title: 'Admission control and graceful degradation under overload',
+    tags: ['overload', 'admission', 'shedding', 'saturation', 'degradation'],
+    scale: 'any',
+    conditions:
+      'Incoming work can exceed the capacity of a service or its dependencies.',
+    mechanism:
+      'Limit admitted work using observed resource pressure and deadlines; reject excess work early or serve a documented cheaper response. Keep queues and retries bounded.',
+    flow: 'Incoming request -> admission/deadline check -> bounded execution; excess load -> explicit rejection or controlled degradation.',
+    failure:
+      'Unbounded waiting and retry amplification consume resources without increasing completed useful work.',
+    intervention:
+      'Measure saturation and useful throughput, apply load shedding, and test recovery rather than assuming autoscaling is instantaneous.',
+    tradeoff:
+      'Some callers receive rejection, reduced freshness or reduced quality to protect the remaining service.',
+    counterexample:
+      'More replicas and a monitoring box alone do not define overload behavior.',
+    dependencies: [],
+    source: {
+      title: 'Google SRE: Handling Overload',
+      url: 'https://sre.google/sre-book/handling-overload/',
+      section: 'Graceful degradation and load shedding',
     },
   },
   {

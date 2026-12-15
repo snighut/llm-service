@@ -83,18 +83,26 @@ export function graphLayout(
     }),
   );
   const ranks = components.map(() => -1);
+  const firstRole = components.map((members) =>
+    Math.min(...members.map((v) => role(nodes[v].type))),
+  );
+  const span = components.map(
+    (members, c) =>
+      Math.max(...members.map((v) => role(nodes[v].type))) - firstRole[c],
+  );
   const rank = (c: number): number => {
     if (ranks[c] >= 0) return ranks[c];
     ranks[c] = Math.max(
       ...components[c].map((v) => role(nodes[v].type)),
-      ...[...predecessors[c]].map((p) => rank(p) + 1),
+      ...[...predecessors[c]].map((p) => rank(p) + span[p] + 1),
     );
     return ranks[c];
   };
   components.forEach((_, c) => rank(c));
   const layers: number[][] = [];
   nodes.forEach((_, v) => {
-    const r = ranks[componentOf[v]];
+    const c = componentOf[v];
+    const r = ranks[c] + role(nodes[v].type) - firstRole[c];
     (layers[r] ||= []).push(v);
   });
   const order = nodes.map((_, v) => v);

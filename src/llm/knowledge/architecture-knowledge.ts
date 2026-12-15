@@ -11,7 +11,7 @@ export const CORPUS_VERSION = digest(
   JSON.stringify(ARCHITECTURE_PATTERNS),
 ).slice(0, 16);
 const MAX_CONTEXT = 7200;
-const MAX_CARDS = 6;
+const MAX_CARDS = 8;
 
 export interface EvidenceCitation {
   id: string;
@@ -295,7 +295,7 @@ export function buildEvidence(
       return false;
     return true;
   });
-  const ranked = allowed
+  const allRanked = allowed
     .filter((card) => scores.has(card.id))
     .map((card) => ({
       card,
@@ -304,6 +304,13 @@ export function buildEvidence(
         card.tags.filter((tag) => queryTerms.has(tag)).length * 0.035,
     }))
     .sort((a, b) => b.score - a.score || a.card.id.localeCompare(b.card.id));
+  const feedStrategies = new Set(['pull-feed', 'hybrid-feed']);
+  const preferredFeed = allRanked.find(({ card }) =>
+    feedStrategies.has(card.id),
+  )?.card.id;
+  const ranked = allRanked.filter(
+    ({ card }) => !feedStrategies.has(card.id) || card.id === preferredFeed,
+  );
   const selected: ArchitecturePattern[] = [];
   const add = (card: ArchitecturePattern) => {
     if (
@@ -325,7 +332,7 @@ export function buildEvidence(
     card.tags.some((tag) => !broadTags.has(tag) && queryTerms.has(tag)),
   );
   const candidates = matching.length ? matching : ranked.slice(0, 1);
-  while (selected.length < 3 && candidates.length) {
+  while (selected.length < 4 && candidates.length) {
     const adjusted = (candidate: (typeof ranked)[number]) =>
       candidate.score -
       Math.max(
