@@ -109,6 +109,7 @@ describe('design generation orchestration', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     delete process.env.DESIGN_LLM_PROVIDER;
+    delete process.env.DESIGN_TARGETED_REPAIR_ENABLED;
     mockModelInvoke
       .mockReset()
       .mockResolvedValue({ content: JSON.stringify(blueprint) });
@@ -141,6 +142,7 @@ describe('design generation orchestration', () => {
   });
 
   it('corrects one invalid targeted repair before writing using the actual rejection diagnostics', async () => {
+    process.env.DESIGN_TARGETED_REPAIR_ENABLED = 'true';
     service['validateDesignAgainstRequirements'] = jest
       .fn()
       .mockResolvedValueOnce({
@@ -195,6 +197,7 @@ describe('design generation orchestration', () => {
   ] as const)(
     'does not retry indefinitely, retry transport failures, or retry a committed repair: %s',
     async (failure) => {
+      process.env.DESIGN_TARGETED_REPAIR_ENABLED = 'true';
       service['validateDesignAgainstRequirements'] = jest
         .fn()
         .mockResolvedValue({ ...validation, passed: false, score: 0 });
@@ -663,6 +666,11 @@ describe('design generation orchestration', () => {
     expect(refinementInput).toContain('SAVED_DRAFT_ARCHITECTURE_EVIDENCE');
     expect(refinementInput).toContain('Audit delivery is incomplete');
     expect(refinementInput).toContain('Write audit outbox');
+    expect(refinementInput).toContain('Send the complete corrected graph');
+    expect(refinementInput).not.toContain(
+      'Send only targeted repair operations',
+    );
+    expect(toolRuntime.repairOnly).not.toBe(true);
     expect(refinementInput).not.toContain('PRIVATE_REFINEMENT_');
     expect(JSON.stringify(mockDesignerInvoke.mock.calls[0])).not.toContain(
       'SAVED_DRAFT_ARCHITECTURE_EVIDENCE',

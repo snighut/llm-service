@@ -462,13 +462,16 @@ Never describe a draft as production-ready. Never include credentials, authentic
         );
         const toolMode: 'create' | 'update' =
           attempt === 1 ? 'create' : 'update';
+        const repairOnly =
+          currentAttempt !== null &&
+          process.env.DESIGN_TARGETED_REPAIR_ENABLED === 'true';
 
         // DesignerAgent
         const designerExecutor = this.createAgentExecutor(
           accessToken,
           maxDesignerIterations,
           toolMode,
-          currentAttempt ? { ...toolRuntime, repairOnly: true } : toolRuntime,
+          repairOnly ? { ...toolRuntime, repairOnly: true } : toolRuntime,
         );
 
         const enrichedInput = [
@@ -486,7 +489,7 @@ Never describe a draft as production-ready. Never include credentials, authentic
             ? `Refiner directives for this attempt:\n- ${refinementDirectives.join('\n- ')}`
             : '',
           activeDesignId
-            ? `Refinement target design ID: ${activeDesignId}\nMANDATORY FOR THIS ATTEMPT: call update_system_design with designId="${activeDesignId}" and only targeted repair operations. Preserve unaffected components/edges automatically; do NOT retransmit the full graph or call create_system_design.`
+            ? `Refinement target design ID: ${activeDesignId}\nMANDATORY FOR THIS ATTEMPT: call update_system_design with designId="${activeDesignId}". ${repairOnly ? 'Send only targeted repair operations. Preserve unaffected components/edges automatically; do NOT retransmit the full graph.' : 'Send the complete corrected graph, including unaffected correct components and connections. This replaces only the owned generated draft; omit incorrect components and edges.'} Never call create_system_design on refinement.`
             : 'This is the initial attempt. Create a new design with create_system_design.',
           'Hard requirements:',
           '- Choose database ownership and access paths for the stated workload; label unspecified scale as an assumption.',
@@ -505,7 +508,7 @@ Never describe a draft as production-ready. Never include credentials, authentic
           .invoke({ input: enrichedInput, chat_history: [] }, { signal })
           .catch((error: unknown) => {
             if (
-              !currentAttempt ||
+              !repairOnly ||
               !(error instanceof GenerationRepairError) ||
               mutationCount !== previousMutationCount
             )
