@@ -47,6 +47,23 @@ const blueprint = {
   entities: [],
   apis: [],
   asyncWorkflows: [],
+  criticalFlows: [
+    {
+      name: 'Save todo',
+      invariant: 'Only the owner can change a todo',
+      authority: 'Todo Database',
+      enforcement: 'Update by todoId and ownerId in one transaction',
+      steps: [
+        { from: 'User', to: 'Todo API', action: 'Save authenticated todo' },
+        {
+          from: 'Todo API',
+          to: 'Todo Database',
+          action: 'Commit owner-scoped todo',
+        },
+      ],
+      recovery: 'Read committed todo after reconnecting',
+    },
+  ],
   recommendedDesignTypes: ['monolith'],
 };
 const design = {
@@ -92,6 +109,7 @@ describe('design generation orchestration', () => {
   beforeEach(async () => {
     jest.clearAllMocks();
     delete process.env.DESIGN_LLM_PROVIDER;
+    delete process.env.DESIGN_TARGETED_REPAIR_ENABLED;
     mockModelInvoke
       .mockReset()
       .mockResolvedValue({ content: JSON.stringify(blueprint) });
@@ -124,6 +142,7 @@ describe('design generation orchestration', () => {
   });
 
   it('corrects one invalid targeted repair before writing using the actual rejection diagnostics', async () => {
+    process.env.DESIGN_TARGETED_REPAIR_ENABLED = 'true';
     service['validateDesignAgainstRequirements'] = jest
       .fn()
       .mockResolvedValueOnce({
@@ -178,6 +197,7 @@ describe('design generation orchestration', () => {
   ] as const)(
     'does not retry indefinitely, retry transport failures, or retry a committed repair: %s',
     async (failure) => {
+      process.env.DESIGN_TARGETED_REPAIR_ENABLED = 'true';
       service['validateDesignAgainstRequirements'] = jest
         .fn()
         .mockResolvedValue({ ...validation, passed: false, score: 0 });
@@ -425,6 +445,41 @@ describe('design generation orchestration', () => {
     }
   });
 
+  it('carries planned flow invariants, enforcement, directed operations and recovery into the designer brief', async () => {
+    await service.generateDesign(
+      { query: 'Design a todo app' },
+      'synthetic-nonworking-token',
+      userId,
+    );
+
+    const brief = mockDesignerInvoke.mock.calls[0][0].input;
+    for (const evidence of [
+      'Only the owner can change a todo',
+      'Authority: Todo Database',
+      'Update by todoId and ownerId in one transaction',
+      'User -> Todo API: Save authenticated todo',
+      'Todo API -> Todo Database: Commit owner-scoped todo',
+      'Read committed todo after reconnecting',
+    ]) {
+      expect(brief).toContain(evidence);
+    }
+  });
+
+  it('does not create a draft when the planner omits concrete critical flows', async () => {
+    mockModelInvoke.mockResolvedValue({
+      content: JSON.stringify({ ...blueprint, criticalFlows: [] }),
+    });
+
+    await expect(
+      service.generateDesign(
+        { query: 'Design a todo app' },
+        'synthetic-nonworking-token',
+        userId,
+      ),
+    ).rejects.toThrow('Design generation failed');
+    expect(mockDesignerInvoke).not.toHaveBeenCalled();
+  });
+
   it('rejects a social-feed design missing core read and fanout mechanisms despite a perfect model score', () => {
     const query = 'Design a microblog';
     const report = service['applyDeterministicSemanticValidation'](
@@ -611,6 +666,11 @@ describe('design generation orchestration', () => {
     expect(refinementInput).toContain('SAVED_DRAFT_ARCHITECTURE_EVIDENCE');
     expect(refinementInput).toContain('Audit delivery is incomplete');
     expect(refinementInput).toContain('Write audit outbox');
+    expect(refinementInput).toContain('Send the complete corrected graph');
+    expect(refinementInput).not.toContain(
+      'Send only targeted repair operations',
+    );
+    expect(toolRuntime.repairOnly).not.toBe(true);
     expect(refinementInput).not.toContain('PRIVATE_REFINEMENT_');
     expect(JSON.stringify(mockDesignerInvoke.mock.calls[0])).not.toContain(
       'SAVED_DRAFT_ARCHITECTURE_EVIDENCE',

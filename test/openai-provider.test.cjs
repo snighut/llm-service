@@ -258,9 +258,17 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
     entities: [],
     apis: [],
     asyncWorkflows: [],
+    criticalFlows: [{
+      name: 'Save record',
+      invariant: 'Only the owner can change a record',
+      authority: 'Record Store',
+      enforcement: 'Update by recordId and ownerId in one transaction',
+      steps: [{ from: 'Record API', to: 'Record Store', action: 'Commit owner-scoped record' }],
+      recovery: 'Read committed state after reconnecting',
+    }],
     recommendedDesignTypes: ['microservice'],
   };
-  const invalidBlueprint = { ...blueprint, actors: [] };
+  const invalidBlueprint = { ...blueprint, actors: [], criticalFlows: [] };
   const requests = [];
   const server = createServer(async (req, res) => {
     let data = '';
@@ -301,10 +309,14 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
     assert.equal(format.json_schema.strict, true);
     assert.equal(format.json_schema.schema.properties.actors.minItems, 1);
     assert.ok(format.json_schema.schema.required.includes('functionalRequirements'));
+    assert.ok(format.json_schema.schema.required.includes('criticalFlows'));
   }
   const repair = requests[1].messages.at(-1).content;
   assert.ok(repair.includes(JSON.stringify({
     previousResponse: JSON.stringify(invalidBlueprint),
-    issues: [{ code: 'too_small', path: ['actors'] }],
+    issues: [
+      { code: 'too_small', path: ['actors'] },
+      { code: 'too_small', path: ['criticalFlows'] },
+    ],
   })));
 });

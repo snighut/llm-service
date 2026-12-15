@@ -40,6 +40,13 @@ and the threshold; disabled or unsuccessful checks leave `status: draft`.
 Neither status establishes production readiness, and all generated records stay
 owner-only.
 
+Planning includes bounded critical flows with authority, enforcement, directed
+operations and recovery; the designer must implement them in the saved graph.
+Refinement sends a complete corrected graph to the owned draft by default.
+`DESIGN_TARGETED_REPAIR_ENABLED=true` opts into experimental patch-only
+refinement with one pre-write correction. Keep it off until real-model tests
+establish reliable patch application; smaller responses alone are not a speedup.
+
 Progress includes a `runId`. To stop, send an authenticated
 `POST /api/v1/agent/generate-design/runs/:runId/cancel` and keep reading the
 original stream until its terminal event. This preserves the confirmed draft ID
