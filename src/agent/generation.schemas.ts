@@ -145,6 +145,28 @@ export const blueprintSchema = z.object({
       }),
     )
     .max(20),
+  criticalFlows: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(64),
+        invariant: z.string().trim().min(1).max(200),
+        authority: z.string().trim().min(1).max(80),
+        enforcement: z.string().trim().min(1).max(200),
+        steps: z
+          .array(
+            z.object({
+              from: z.string().trim().min(1).max(64),
+              to: z.string().trim().min(1).max(64),
+              action: z.string().trim().min(1).max(80),
+            }),
+          )
+          .min(1)
+          .max(8),
+        recovery: z.string().trim().min(1).max(200),
+      }),
+    )
+    .min(1)
+    .max(4),
   recommendedDesignTypes: strings,
 });
 

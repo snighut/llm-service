@@ -31,37 +31,7 @@ import { z } from 'zod';
 import { GenerationError } from './generation.error';
 import { GenerationRepairError } from './generation-repair';
 
-interface ArchitectApiDefinition {
-  name: string;
-  method: string;
-  path: string;
-  purpose: string;
-  request?: Record<string, unknown>;
-  responseMetadata?: Record<string, unknown>;
-}
-
-interface ArchitectAsyncWorkflow {
-  name: string;
-  trigger: string;
-  queueOrStream: string;
-  consumers: string[];
-  outcome: string;
-}
-
-interface ArchitectBlueprint {
-  actors: string[];
-  functionalRequirements: string[];
-  nonFunctionalRequirements: string[];
-  scalabilityDecisions: string[];
-  entities: Array<{
-    name: string;
-    purpose: string;
-    keyFields: string[];
-  }>;
-  apis: ArchitectApiDefinition[];
-  asyncWorkflows: ArchitectAsyncWorkflow[];
-  recommendedDesignTypes: string[];
-}
+type ArchitectBlueprint = z.infer<typeof blueprintSchema>;
 
 interface DesignValidationReport {
   score: number;
@@ -189,6 +159,8 @@ Include concise context on each component: purpose, limitations, alternatives, s
 Keep purpose, limitations, alternatives and scalingPlan to short clauses. In mechanisms, state the actual algorithms, keys, consistency or failure handling needed to fulfill this component's requirements.
 Use short component names (at most four words) and concise labels. Never replace a required mechanism with a generic statement such as "handle requests" or "scale with traffic".
 Available visual types are NOT a component checklist. Derive components from the core read/write/event flows, not from the icon menu.
+Translate the brief's critical flows into actual directed connections and component mechanisms. Reuse its exact responsibility names where applicable; combine compatible roles rather than allocating a separate service and queue to every verb.
+For each flow, preserve its authority, enforcement keys/guards and recovery path. Prose in the plan does not implement a missing graph edge or storage constraint. Correct a contradictory plan using the user requirements and applicable evidence, rather than copying its mistake.
 The component limit is a ceiling, not a target. Prefer 8-14 meaningful nodes; merge incidental capabilities and omit optional infrastructure before dropping core persistence or read/write edges.
 Choose one storage implementation for each responsibility; alternatives belong in context, not duplicate deployed components.
 Prefer one client node unless separate client flows matter. Keep rate limiting and upload signing in the responsible gateway/service unless separation is justified.
@@ -901,12 +873,18 @@ Return JSON with this exact shape:
   "entities": [{ "name": string, "purpose": string, "keyFields": string[] }],
   "apis": [{ "name": string, "method": string, "path": string, "purpose": string, "request": object, "responseMetadata": object }],
   "asyncWorkflows": [{ "name": string, "trigger": string, "queueOrStream": string, "consumers": string[], "outcome": string }],
+  "criticalFlows": [{ "name": string, "invariant": string, "authority": string, "enforcement": string, "steps": [{ "from": string, "to": string, "action": string }], "recovery": string }],
   "recommendedDesignTypes": string[]
 }
 
 Rules:
 - Be concise and avoid repeating details across sections. Omit optional API request/response objects unless needed by the user.
 - Prefer a focused set of core requirements and mechanisms over an exhaustive product feature inventory.
+- Put implementation detail in 1-4 criticalFlows, not repeated across every summary section. Keep each flow to at most 8 essential directed operations and each action to 80 characters.
+- Each critical flow must identify the correctness invariant, authoritative store or state owner, concrete enforcing algorithm/keys/guards, and recovery after interruption or retry. State explicit limits when recovery is not guaranteed.
+- Use consistent component responsibility names in from/to. These are graph endpoints, not entity fields or vague phases. For reads, show the caller accessing the authoritative store; do not reverse the request direction merely to describe a response.
+- A synchronous flow does not need a broker or worker. Reuse a service/store across compatible flows; do not turn every API, entity or state transition into a separate deployed component.
+- For actual asynchronous work, show intake/publication, consumption and durable state changes as distinct directed operations. Name the store that commits business state plus outbox together and the relay reading it, if choosing outbox publication.
 - recommendedDesignTypes means a few architectural patterns (such as layered or event-driven), NOT a list of visual component types to instantiate.
 - Actors are external users/roles or external systems, not a component inventory.
 - Include concrete functional requirements.
@@ -976,6 +954,14 @@ Rules:
         .join('\n- ')}`,
     );
     lines.push(
+      `Critical flows (implement in graph edges and component mechanisms):\n${blueprint.criticalFlows
+        .map(
+          (flow) =>
+            `${flow.name}\nInvariant: ${flow.invariant}\nAuthority: ${flow.authority}\nEnforcement: ${flow.enforcement}\nOperations:\n${flow.steps.map((step) => `- ${step.from} -> ${step.to}: ${step.action}`).join('\n')}\nRecovery: ${flow.recovery}`,
+        )
+        .join('\n\n')}`,
+    );
+    lines.push(
       `Recommended design types: ${blueprint.recommendedDesignTypes.join(', ')}`,
     );
     lines.push(this.formatContextChecklist(contextDossier));
@@ -1040,6 +1026,7 @@ Rules:
 - Verify if generated items include purpose/limitations/alternatives/scaling context.
 - Verify read-heavy/write-heavy DB choices, async workflows, and scale strategies where relevant.
 - Verify complete directed paths for core writes, reads, and event consumers, not merely the presence of component names.
+- For each critical flow, verify its authority, enforcing keys/guards, directed operations and recovery in the actual saved graph. Do not award credit for a guarantee stated only in the blueprint.
 - Flag nonsensical flows or technology claims (such as a CDN consuming business events or clients using server autoscaling).
 - Evaluate the actual saved graph, not the retrieved examples. Do not give credit for a reference unless its applicable mechanism is implemented, and do not require irrelevant reference features.
 `;

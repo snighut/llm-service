@@ -47,6 +47,23 @@ const blueprint = {
   entities: [],
   apis: [],
   asyncWorkflows: [],
+  criticalFlows: [
+    {
+      name: 'Save todo',
+      invariant: 'Only the owner can change a todo',
+      authority: 'Todo Database',
+      enforcement: 'Update by todoId and ownerId in one transaction',
+      steps: [
+        { from: 'User', to: 'Todo API', action: 'Save authenticated todo' },
+        {
+          from: 'Todo API',
+          to: 'Todo Database',
+          action: 'Commit owner-scoped todo',
+        },
+      ],
+      recovery: 'Read committed todo after reconnecting',
+    },
+  ],
   recommendedDesignTypes: ['monolith'],
 };
 const design = {
@@ -423,6 +440,41 @@ describe('design generation orchestration', () => {
     ]) {
       expect(summary).toContain(evidence);
     }
+  });
+
+  it('carries planned flow invariants, enforcement, directed operations and recovery into the designer brief', async () => {
+    await service.generateDesign(
+      { query: 'Design a todo app' },
+      'synthetic-nonworking-token',
+      userId,
+    );
+
+    const brief = mockDesignerInvoke.mock.calls[0][0].input;
+    for (const evidence of [
+      'Only the owner can change a todo',
+      'Authority: Todo Database',
+      'Update by todoId and ownerId in one transaction',
+      'User -> Todo API: Save authenticated todo',
+      'Todo API -> Todo Database: Commit owner-scoped todo',
+      'Read committed todo after reconnecting',
+    ]) {
+      expect(brief).toContain(evidence);
+    }
+  });
+
+  it('does not create a draft when the planner omits concrete critical flows', async () => {
+    mockModelInvoke.mockResolvedValue({
+      content: JSON.stringify({ ...blueprint, criticalFlows: [] }),
+    });
+
+    await expect(
+      service.generateDesign(
+        { query: 'Design a todo app' },
+        'synthetic-nonworking-token',
+        userId,
+      ),
+    ).rejects.toThrow('Design generation failed');
+    expect(mockDesignerInvoke).not.toHaveBeenCalled();
   });
 
   it('rejects a social-feed design missing core read and fanout mechanisms despite a perfect model score', () => {
