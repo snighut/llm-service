@@ -97,13 +97,13 @@ export class LlmService {
           let hasContent = false;
           for await (const chunk of stream) {
             if (chunk.trim()) hasContent = true;
-            if (!responding && options.reportStatus) {
+            if (hasContent && !responding && options.reportStatus) {
               yield 'event: status\ndata: {"phase":"responding"}\n\n';
               responding = true;
             }
-            if (!hasContent) throw new Error('Model returned an empty answer');
-            yield `data: ${chunk.replace(/\n/g, '\ndata: ')}\n\n`;
+            if (chunk) yield `data: ${chunk.replace(/\n/g, '\ndata: ')}\n\n`;
           }
+          if (!hasContent) throw new Error('Model returned an empty answer');
           if (footer) yield `data: ${footer.replace(/\n/g, '\ndata: ')}\n\n`;
           yield 'data: [DONE]\n\n';
         })(),

@@ -73,25 +73,56 @@ describe('grounded chat model input and streaming', () => {
     expect(text).toContain('\ndata: Then repopulate cache.');
   });
 
-  it('does not turn an empty model stream into an answer containing only references', async () => {
+  it('accepts empty provider metadata chunks before and after the answer', async () => {
     mockStream.mockResolvedValue(
       (async function* () {
         yield await Promise.resolve('');
+        yield '\n';
+        yield 'A real answer.';
+        yield '';
       })(),
     );
     const output = await new LlmService(new HttpService()).streamTokens(
       'Question',
       'qwen',
       [],
-      { evidence },
+      { evidence, reportStatus: true },
     );
-    const consume = async () => {
-      for await (const chunk of output) {
-        expect(String(chunk)).not.toContain('Retrieved references');
-      }
-    };
-    await expect(consume()).rejects.toThrow('empty answer');
+    let text = '';
+    for await (const chunk of output) text += String(chunk);
+    expect(text).toContain('data: A real answer.');
+    expect(text).toContain('Retrieved references');
+    expect(text).toContain('[DONE]');
+    expect(text.match(/"phase":"responding"/g)).toHaveLength(1);
+    expect(text.indexOf('"phase":"responding"')).toBeLessThan(
+      text.indexOf('data: A real answer.'),
+    );
   });
+
+  it.each([{ chunks: [] }, { chunks: [''] }, { chunks: ['', ' \n', ''] }])(
+    'does not turn an empty or whitespace-only stream into a reference-only answer: $chunks',
+    async ({ chunks }) => {
+      mockStream.mockResolvedValue(
+        (async function* () {
+          for (const chunk of chunks) yield await Promise.resolve(chunk);
+        })(),
+      );
+      const output = await new LlmService(new HttpService()).streamTokens(
+        'Question',
+        'qwen',
+        [],
+        { evidence, reportStatus: true },
+      );
+      const consume = async () => {
+        for await (const chunk of output) {
+          expect(String(chunk)).not.toMatch(
+            /Retrieved references|\[DONE\]|"phase":"responding"/,
+          );
+        }
+      };
+      await expect(consume()).rejects.toThrow('empty answer');
+    },
+  );
 
   it('uses only recent user turns for bounded follow-up retrieval, not prior assistant answers', () => {
     const query = chatRetrievalQuery('What about its failure mode?', [
