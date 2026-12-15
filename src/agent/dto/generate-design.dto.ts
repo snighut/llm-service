@@ -35,14 +35,15 @@ export class GenerateDesignOptionsDto {
   enableWebSearch?: boolean = false;
 
   @ApiPropertyOptional({
-    description: 'Maximum number of components to generate',
-    default: 20,
+    description:
+      'Component ceiling; defaults to 14 for new designs or 20 when refining a source design',
+    default: 14,
   })
   @IsOptional()
   @IsInt()
   @Min(1)
   @Max(40)
-  maxComponents?: number = 20;
+  maxComponents?: number;
 
   @ApiPropertyOptional({
     description: 'Maximum number of iterations for agent reasoning',

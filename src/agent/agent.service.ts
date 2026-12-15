@@ -25,11 +25,8 @@ import {
   type TextProvider,
 } from '../llm/provider';
 import type { DesignToolRuntime, GenerationRuntime } from './generation.types';
-import {
-  blueprintSchema,
-  refinementSchema,
-  validationSchema,
-} from './generation.schemas';
+import { blueprintSchema, validationSchema } from './generation.schemas';
+import { evaluateFlowTopology } from './flow-topology';
 import { z } from 'zod';
 import { GenerationError } from './generation.error';
 
@@ -316,13 +313,14 @@ Never describe a draft as production-ready. Never include credentials, authentic
     });
 
     let activeDesignId: string | undefined;
+    let draftEvidenceContext: Record<string, unknown> = {};
     let mutationCount = 0;
     const pendingWrites = new Set<Promise<unknown>>();
     const toolRuntime: DesignToolRuntime = {
       signal,
       userId,
       runId: traceRunId,
-      maxComponents: dto.options?.maxComponents ?? 20,
+      maxComponents: dto.options?.maxComponents ?? (dto.designId ? 20 : 14),
       trackWrite: (write) => {
         pendingWrites.add(write);
         void write.then(
@@ -457,6 +455,12 @@ Never describe a draft as production-ready. Never include credentials, authentic
         apis: blueprint.apis.length,
         asyncWorkflows: blueprint.asyncWorkflows.length,
       });
+      draftEvidenceContext = {
+        traceRunId,
+        architectureBlueprint: blueprint,
+        retrievalEvidence: evidence,
+        contextDossier,
+      };
 
       let refinementDirectives: string[] = [];
       let currentAttempt: MultiAgentAttempt | null = null;
@@ -560,6 +564,24 @@ Never describe a draft as production-ready. Never include credentials, authentic
           this.extractLatestMutationToolInput(intermediateSteps);
         const designForValidation = createdDesign;
 
+        await this.designToolsService.attachDesignContext(
+          accessToken,
+          designId,
+          {
+            ...draftEvidenceContext,
+            generation: {
+              status: 'draft',
+              ownerId: userId,
+              runId: traceRunId,
+              sourceDesignId: dto.designId,
+              validationEnabled,
+              validationThreshold,
+              attempt,
+            },
+          },
+          toolRuntime,
+        );
+
         progress({ phase: 'validating', attempt, totalAttempts });
         const validation = validationEnabled
           ? await this.validateDesignAgainstRequirements(
@@ -636,13 +658,13 @@ Never describe a draft as production-ready. Never include credentials, authentic
           totalAttempts,
           score: validation.score,
         });
-        refinementDirectives = await this.generateRefinementDirectives(
-          requestBrief,
-          blueprint,
-          validation,
-          contextDossier,
-          { signal },
-        );
+        refinementDirectives = [
+          ...new Set([
+            ...validation.recommendations,
+            ...validation.missingRequirements,
+            ...validation.gaps,
+          ]),
+        ].slice(0, 8);
 
         this.traceService.appendStage(traceRunId, 'refinement_generated', {
           attempt,
@@ -784,6 +806,7 @@ Never describe a draft as production-ready. Never include credentials, authentic
             accessToken,
             activeDesignId,
             {
+              ...draftEvidenceContext,
               generation: {
                 status: cancelled ? 'cancelled' : 'failed',
                 ownerId: userId,
@@ -936,31 +959,6 @@ Rules:
     return lines.join('\n\n');
   }
 
-  private async generateRefinementDirectives(
-    query: string,
-    blueprint: ArchitectBlueprint,
-    validation: DesignValidationReport,
-    contextDossier: ArchitectureContextDossier,
-    runtime: GenerationRuntime = {},
-  ): Promise<string[]> {
-    const prompt = `You are a RefinerAgent for system design quality.
-Return STRICT JSON only as: { "directives": string[] }.
-
-User request: ${query}
-Blueprint:
-${JSON.stringify(blueprint)}
-Context dossier:
-${JSON.stringify(contextDossier)}
-Validation report:
-${JSON.stringify(validation)}
-
-Create concise, actionable directives for the next DesignerAgent attempt.
-Prioritize fixing missingRequirements and gaps first.`;
-
-    return (await this.invokeJsonPrompt(prompt, refinementSchema, runtime))
-      .directives;
-  }
-
   private async validateDesignAgainstRequirements(
     query: string,
     blueprint: ArchitectBlueprint,
@@ -970,6 +968,24 @@ Prioritize fixing missingRequirements and gaps first.`;
     semanticQuery = query,
     referenceContext = '',
   ): Promise<DesignValidationReport> {
+    const structural = this.evaluateDesignSemantics(
+      semanticQuery,
+      blueprint,
+      design,
+      contextDossier,
+    );
+    if (structural.criticalIssueCount > 0) {
+      return {
+        score: 0,
+        passed: false,
+        missingRequirements: structural.missingRequirements,
+        gaps: structural.gaps,
+        recommendations: [
+          ...structural.recommendations,
+          'Model review was not run: repair critical structural failures first. This score is not an independent quality assessment.',
+        ],
+      };
+    }
     const prompt = `You are a strict architecture validator. Return STRICT JSON only.
 
 User request: ${query}
@@ -1207,6 +1223,12 @@ Rules:
 
     let penalty = 0;
     let criticalIssueCount = 0;
+
+    const topologyIssues = evaluateFlowTopology(query, items, connections);
+    gaps.push(...topologyIssues);
+    recommendations.push(...topologyIssues);
+    penalty += Math.min(40, topologyIssues.length * 10);
+    criticalIssueCount += topologyIssues.length;
 
     const contextIssueItems: string[] = [];
     const requiredContextKeys = [

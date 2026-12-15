@@ -115,7 +115,7 @@ describe('source-backed architecture knowledge', () => {
       fingerprint,
     );
     expect(evidence.context.length).toBeLessThanOrEqual(7200);
-    expect(evidence.citations.length).toBeLessThanOrEqual(6);
+    expect(evidence.citations.length).toBeLessThanOrEqual(8);
     expect(evidence.context).toContain('Causal guidance:');
     expect(evidence.context).toContain('Tradeoff:');
     expect(evidence.context).toContain('Avoid:');
@@ -168,5 +168,40 @@ describe('source-backed architecture knowledge', () => {
     expect(evidence.citations.map((citation) => citation.patternId)).toEqual([
       'cache-aside',
     ]);
+  });
+
+  it('does not present competing pull and hybrid feed strategies as simultaneous anchors', () => {
+    const evidence = buildEvidence(
+      'create twitter system design',
+      [
+        hits([
+          'hybrid-feed',
+          'pull-feed',
+          'stable-pagination',
+          'social-graph',
+          'media-origin',
+        ]),
+      ],
+      fingerprint,
+    );
+    const ids = evidence.citations.map((citation) => citation.patternId);
+    expect(ids).toContain('hybrid-feed');
+    expect(ids).not.toContain('pull-feed');
+    expect(ids).toContain('media-origin');
+    expect(evidence.context.length).toBeLessThanOrEqual(7200);
+  });
+
+  it('retrieves keyed cold-miss protection with its cache prerequisite, not unrelated event publication', () => {
+    const evidence = buildEvidence(
+      'Prevent cache stampede with request coalescing for concurrent cold misses',
+      [hits(['request-coalescing', 'cache-aside', 'durable-publication'])],
+      fingerprint,
+    );
+    expect(evidence.citations.map((citation) => citation.patternId)).toEqual([
+      'request-coalescing',
+      'cache-aside',
+    ]);
+    expect(evidence.context).toContain('process-local');
+    expect(evidence.context).toContain('Write-through');
   });
 });

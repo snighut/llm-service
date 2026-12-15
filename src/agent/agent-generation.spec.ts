@@ -8,6 +8,8 @@ import { blueprintSchema } from './generation.schemas';
 import type { DesignToolRuntime, GenerationProgress } from './generation.types';
 import { GenerationError } from './generation.error';
 import { createChatModel, llmProvider } from '../llm/provider';
+import { plainToInstance } from 'class-transformer';
+import { GenerateDesignDto } from './dto/generate-design.dto';
 
 const mockModelInvoke = jest.fn<
   Promise<{ content: string }>,
@@ -216,6 +218,26 @@ describe('design generation orchestration', () => {
     expect(service['validateDesignAgainstRequirements']).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { source: undefined, limit: undefined, expected: 14 },
+    { source: sourceId, limit: undefined, expected: 20 },
+    { source: undefined, limit: 9, expected: 9 },
+  ])(
+    'honors effective component limits after real DTO transformation: $expected',
+    async ({ source, limit, expected }) => {
+      const dto = plainToInstance(GenerateDesignDto, {
+        query: 'Design a todo app',
+        designId: source,
+        options: {
+          enableValidationLoop: false,
+          ...(limit === undefined ? {} : { maxComponents: limit }),
+        },
+      });
+      await service.generateDesign(dto, 'synthetic-nonworking-token', userId);
+      expect(toolRuntime.maxComponents).toBe(expected);
+    },
+  );
+
   it('validates architecture evidence without sending canvas metadata to the model', async () => {
     mockModelInvoke.mockResolvedValueOnce({
       content: JSON.stringify(validation),
@@ -230,12 +252,38 @@ describe('design generation orchestration', () => {
         thumbnail: 'PRIVATE_THUMBNAIL_CANARY',
         items: [
           {
+            name: 'Client',
+            type: 'web-app',
+            context: {
+              purpose: 'Read owner-scoped todos',
+              limitations: 'Requires authenticated API access',
+              alternatives: 'Mobile client',
+              scalingPlan: 'Serve static assets',
+            },
+          },
+          {
             ...design.items[0],
             uidata: { canvas: 'PRIVATE_ITEM_CANARY' },
-            context: { purpose: 'Persist todos transactionally' },
+            context: {
+              purpose: 'Persist todos transactionally',
+              limitations: 'Single-region baseline',
+              alternatives: 'Managed relational database',
+              scalingPlan: 'Index owner and creation time',
+            },
+          },
+          {
+            name: 'Todo Database',
+            type: 'database',
+            context: {
+              purpose: 'Durable owner-scoped todos',
+              limitations: 'Single-region baseline',
+              alternatives: 'Managed relational database',
+              scalingPlan: 'Index owner and creation time',
+            },
           },
         ],
         connections: [
+          { from: 'Client', to: 'Todo API', label: 'Read todos' },
           { from: 'Todo API', to: 'Todo Database', label: 'Read todos' },
         ],
       },
@@ -299,6 +347,23 @@ describe('design generation orchestration', () => {
         expect.stringContaining('Stable cursor pagination'),
       ]),
     );
+  });
+
+  it('repairs critical structural failures before spending a model validation call', async () => {
+    service['validateDesignAgainstRequirements'] =
+      AgentService.prototype['validateDesignAgainstRequirements'];
+    const report = await service['validateDesignAgainstRequirements'](
+      'Design a microblog',
+      blueprint,
+      design,
+      service['buildContextDossier']('Design a microblog', ''),
+    );
+    expect(report.passed).toBe(false);
+    expect(report.score).toBe(0);
+    expect(report.recommendations.join(' ')).toContain(
+      'Model review was not run',
+    );
+    expect(mockModelInvoke).not.toHaveBeenCalled();
   });
 
   it.each(['purpose', 'mechanisms'])(
@@ -393,13 +458,9 @@ describe('design generation orchestration', () => {
       ],
       context: { ownerId: 'PRIVATE_REFINEMENT_OWNER_CANARY' },
     });
-    mockModelInvoke
-      .mockResolvedValueOnce({ content: JSON.stringify(blueprint) })
-      .mockResolvedValueOnce({
-        content: JSON.stringify({
-          directives: ['Persist audit events reliably'],
-        }),
-      });
+    mockModelInvoke.mockResolvedValueOnce({
+      content: JSON.stringify(blueprint),
+    });
     service['validateDesignAgainstRequirements'] = jest
       .fn()
       .mockResolvedValueOnce({
@@ -407,6 +468,7 @@ describe('design generation orchestration', () => {
         score: 60,
         passed: false,
         gaps: ['Audit delivery is incomplete'],
+        recommendations: ['Persist audit events reliably'],
       })
       .mockResolvedValueOnce(validation);
     const result = await service.generateDesign(
@@ -415,7 +477,7 @@ describe('design generation orchestration', () => {
       userId,
     );
     expect(result.status).toBe('validated');
-    expect(mockModelInvoke).toHaveBeenCalledTimes(2);
+    expect(mockModelInvoke).toHaveBeenCalledTimes(1);
     expect(mockDesignerInvoke).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(mockDesignerInvoke.mock.calls[1])).toContain(
       'Persist audit events reliably',
@@ -430,6 +492,67 @@ describe('design generation orchestration', () => {
     );
     expect(tools.attachDesignContext.mock.calls[0][2]).toMatchObject({
       architectureBlueprint: blueprint,
+    });
+  });
+
+  it('checkpoints retrieval provenance before validation can fail', async () => {
+    const evidence = {
+      corpusVersion: 'checkpoint-test',
+      context: 'Conditional guidance',
+      citations: [],
+      gaps: [],
+    };
+    rag.getArchitectureEvidence.mockResolvedValue(evidence);
+    service['validateDesignAgainstRequirements'] = jest
+      .fn()
+      .mockRejectedValue(new Error('Synthetic validation interruption'));
+    await expect(
+      service.generateDesign(
+        { query: 'Design a todo app', options: { enableRagContext: true } },
+        'synthetic-nonworking-token',
+        userId,
+      ),
+    ).rejects.toThrow('Design generation failed');
+    expect(tools.attachDesignContext.mock.calls[0][2]).toMatchObject({
+      architectureBlueprint: blueprint,
+      retrievalEvidence: evidence,
+      generation: { status: 'draft', attempt: 1 },
+    });
+    expect(tools.attachDesignContext.mock.calls.at(-1)?.[2]).toMatchObject({
+      generation: { status: 'failed' },
+    });
+    expect(tools.attachDesignContext.mock.invocationCallOrder[0]).toBeLessThan(
+      (service['validateDesignAgainstRequirements'] as jest.Mock).mock
+        .invocationCallOrder[0],
+    );
+  });
+
+  it('retains evidence when cancellation wins immediately after the draft commit', async () => {
+    const cancellation = new AbortController();
+    const evidence = {
+      corpusVersion: 'commit-boundary-test',
+      context: 'Conditional guidance',
+      citations: [],
+      gaps: [],
+    };
+    rag.getArchitectureEvidence.mockResolvedValue(evidence);
+    mockDesignerInvoke.mockImplementationOnce(() => {
+      toolRuntime.onMutation?.({ ...draft, operation: 'create' });
+      cancellation.abort();
+      return Promise.resolve({ output: '', intermediateSteps: [] });
+    });
+    await expect(
+      service.generateDesign(
+        { query: 'Design a todo app', options: { enableRagContext: true } },
+        'synthetic-nonworking-token',
+        userId,
+        { signal: cancellation.signal },
+      ),
+    ).rejects.toThrow('Design generation was cancelled');
+    expect(tools.attachDesignContext.mock.calls[0][2]).toMatchObject({
+      architectureBlueprint: blueprint,
+      retrievalEvidence: evidence,
+      generation: { status: 'cancelled' },
     });
   });
 

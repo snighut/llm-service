@@ -21,6 +21,7 @@ interface GraphPayload {
     connectionType?: string;
   }>;
   designGroups: Array<{
+    name: string;
     uidata: Box;
     designs: Array<{ name: string }>;
     context?: unknown;
@@ -228,6 +229,10 @@ describe('generated graph geometry', () => {
     const first = http.post.mock.calls[0][1];
     const second = http.post.mock.calls[1][1];
     assertGeometry(first);
+    expect(first.designGroups).toEqual([]);
+    expect(
+      first.items.find((item) => item.name === 'Orders')!.uidata.x,
+    ).toBeLessThan(first.items.find((item) => item.name === 'SQL')!.uidata.x);
     const positions = (
       payload: GraphPayload,
     ): Record<string, Box & { zIndex: number }> =>
@@ -239,6 +244,82 @@ describe('generated graph geometry', () => {
         zIndex: positions(first)[name].zIndex,
       });
     }
+  });
+});
+
+describe('automatic generated responsibility groups', () => {
+  it('creates neat editable groups and recomputes membership when refinement adds a worker', async () => {
+    const { http, service } = harness();
+    const runtime: DesignToolRuntime = { maxComponents: 10 };
+    await service
+      .getCreateSystemDesignTool('synthetic-token', undefined, runtime)
+      .invoke(compactFixture);
+    const created = http.post.mock.calls[0][1];
+    assertGeometry(created);
+    expect(created.designGroups.map((group) => group.name)).toEqual([
+      'Clients',
+      'Ingress and delivery',
+      'Application services',
+      'Data and assets',
+    ]);
+    expect(
+      created.designGroups
+        .flatMap((group) => group.designs.map((ref) => ref.name))
+        .sort(),
+    ).toEqual(created.items.map((item) => item.name).sort());
+
+    http.get.mockReturnValue(of({ data: { id: ID, ...created } }));
+    await service
+      .getUpdateSystemDesignTool('synthetic-token', undefined, {
+        ...runtime,
+        targetDesignId: ID,
+      })
+      .invoke({
+        ...compactFixture,
+        designId: ID,
+        items: [
+          ...compactFixture.items,
+          { ...compactFixture.items[2], name: 'Export Worker', type: 'lambda' },
+          { ...compactFixture.items[2], name: 'Jobs', type: 'message-queue' },
+        ],
+        connections: [
+          ...compactFixture.connections,
+          { from: 'Orders', to: 'Jobs', label: 'Publish export' },
+          { from: 'Jobs', to: 'Export Worker', label: 'Consume export' },
+          { from: 'Export Worker', to: 'SQL', label: 'Read revision' },
+        ],
+      });
+    const updated = http.put.mock.calls[0][1];
+    assertGeometry(updated);
+    const members = updated.designGroups.flatMap((group) =>
+      group.designs.map((ref) => ref.name),
+    );
+    expect(members.sort()).toEqual(
+      updated.items.map((item) => item.name).sort(),
+    );
+    expect(new Set(members).size).toBe(updated.items.length);
+    expect(
+      updated.designGroups
+        .find((group) => group.name === 'Asynchronous processing')
+        ?.designs.map((ref) => ref.name),
+    ).toEqual(['Export Worker', 'Jobs']);
+  });
+
+  it('preserves explicit group names, context and memberships rather than replacing them', async () => {
+    const { http, service } = harness();
+    await service
+      .getCreateSystemDesignTool('synthetic-token', undefined, {
+        maxComponents: 10,
+      })
+      .invoke(fixture);
+    const payload = http.post.mock.calls[0][1];
+    expect(payload.designGroups.map((group) => group.name)).toEqual(
+      fixture.designGroups.map((group) => group.name),
+    );
+    expect(payload.designGroups[0].context).toEqual({
+      purpose: 'Entry points',
+    });
+    assertGeometry(payload);
   });
 });
 
