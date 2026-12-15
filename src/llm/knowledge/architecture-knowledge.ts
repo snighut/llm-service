@@ -313,7 +313,18 @@ export function buildEvidence(
       selected.push(card);
   };
   // Penalize overlapping tag sets, reserving room for causal prerequisites.
-  const candidates = [...ranked];
+  const broadTags = new Set([
+    'read',
+    'write',
+    'recovery',
+    'security',
+    'persistence',
+    'latency',
+  ]);
+  const matching = ranked.filter(({ card }) =>
+    card.tags.some((tag) => !broadTags.has(tag) && queryTerms.has(tag)),
+  );
+  const candidates = matching.length ? matching : ranked.slice(0, 1);
   while (selected.length < 3 && candidates.length) {
     const adjusted = (candidate: (typeof ranked)[number]) =>
       candidate.score -
@@ -340,7 +351,6 @@ export function buildEvidence(
       if (related) add(related);
     }
   }
-  ranked.forEach(({ card }) => add(card));
   const citations: EvidenceCitation[] = [];
   const sections: string[] = [];
   const gaps: string[] = [];

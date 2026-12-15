@@ -149,4 +149,24 @@ describe('source-backed architecture knowledge', () => {
       vector.values.every((value) => Number.isFinite(value) && value > 0),
     ).toBe(true);
   });
+
+  it('does not fill narrow requests with unrelated top-k guidance', () => {
+    const evidence = buildEvidence(
+      'A cache outage must not lose saved product records',
+      [
+        hits([
+          'cache-aside',
+          'idempotent-consumers',
+          'object-authorization',
+          'durable-publication',
+          'stable-pagination',
+          'bounded-recovery',
+        ]),
+      ],
+      fingerprint,
+    );
+    expect(evidence.citations.map((citation) => citation.patternId)).toEqual([
+      'cache-aside',
+    ]);
+  });
 });
