@@ -5,7 +5,7 @@ import {
   QdrantKnowledgeStore,
 } from './architecture-knowledge';
 
-// Held-out phrasings and expected mechanisms, not generation answers or reference graphs.
+// Retrieval regression cases, not generation answers or reference graphs.
 const cases = [
   {
     id: 'commit-notification-gap',
@@ -18,6 +18,11 @@ const cases = [
     query:
       'A cache outage must not make previously saved product records disappear.',
     expected: ['cache-aside'],
+    forbidden: [
+      'durable-publication',
+      'idempotent-consumers',
+      'object-authorization',
+    ],
   },
   {
     id: 'redelivered-side-effect',
