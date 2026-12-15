@@ -1,6 +1,66 @@
 import { evaluateFlowTopology } from './flow-topology';
 
 describe('saved graph flow topology', () => {
+  it('requires a real asset origin, including indirect HTTP origins and explicit origin responses', () => {
+    const graph = [
+      { name: 'CDN', type: 'cdn' },
+      { name: 'Origin API', type: 'microservice' },
+      { name: 'Assets', type: 'storage' },
+    ];
+    expect(
+      evaluateFlowTopology('Image editor', graph, [
+        { from: 'Origin API', to: 'CDN', label: 'Upload image to CDN' },
+      ]),
+    ).toEqual([expect.stringContaining('actual object/asset origin path')]);
+    for (const edges of [
+      [
+        { from: 'CDN', to: 'Origin API', label: 'Fetch signed origin object' },
+        { from: 'Origin API', to: 'Assets', label: 'Read authorized image' },
+      ],
+      [{ from: 'Assets', to: 'CDN', label: 'Origin response bytes' }],
+    ])
+      expect(evaluateFlowTopology('Image editor', graph, edges)).toEqual([]);
+  });
+
+  it('does not credit split-store outbox claims and requires publication from the actual commit boundary', () => {
+    const graph = [
+      {
+        name: 'Order API',
+        type: 'microservice',
+        context: { mechanisms: ['Transactional outbox'] },
+      },
+      { name: 'Orders', type: 'database' },
+      { name: 'Separate Log', type: 'database' },
+      { name: 'Publisher', type: 'microservice' },
+      { name: 'Events', type: 'message-queue' },
+    ];
+    const split = [
+      { from: 'Order API', to: 'Orders', label: 'Persist order' },
+      { from: 'Order API', to: 'Separate Log', label: 'Publish event' },
+      { from: 'Separate Log', to: 'Events', label: 'Publish event' },
+    ];
+    expect(evaluateFlowTopology('Checkout', graph, split)).toEqual([
+      expect.stringContaining('same authoritative database transaction'),
+    ]);
+    const atomic = [
+      {
+        from: 'Order API',
+        to: 'Orders',
+        label: 'Commit order and outbox in one transaction',
+      },
+    ];
+    expect(evaluateFlowTopology('Checkout', graph, atomic)).toEqual([
+      expect.stringContaining('no actual relay read'),
+    ]);
+    expect(
+      evaluateFlowTopology('Checkout', graph, [
+        ...atomic,
+        { from: 'Publisher', to: 'Orders', label: 'Poll committed outbox' },
+        { from: 'Publisher', to: 'Events', label: 'Publish event' },
+      ]),
+    ).toEqual([]);
+  });
+
   const nodes = [
     { name: 'Timeline Service', type: 'microservice' },
     { name: 'Post Service', type: 'microservice' },

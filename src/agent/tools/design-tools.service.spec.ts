@@ -324,6 +324,63 @@ describe('automatic generated responsibility groups', () => {
 });
 
 describe('generation runtime', () => {
+  it('applies targeted repairs through the owned update path and retains a confirmed replay snapshot without resurrecting intentional removals', async () => {
+    const { http, service } = harness();
+    await service
+      .getCreateSystemDesignTool('synthetic-token', undefined, {
+        maxComponents: 6,
+      })
+      .invoke(compactFixture);
+    const created = http.post.mock.calls[0][1];
+    const designId = '45dbe659-62db-491c-b3be-b92fe25cb22b';
+    http.get.mockReturnValue(of({ data: { ...created, id: designId } }));
+    http.put.mockImplementation((_url, payload) =>
+      of({ data: { ...payload, id: designId } }),
+    );
+    const [repair] = service.getAllTools('synthetic-token', 'update', {
+      maxComponents: 6,
+      targetDesignId: designId,
+      repairOnly: true,
+    });
+    const patch = {
+      designId,
+      upsertItems: [],
+      removeItems: ['Web', 'Gateway', 'Billing', 'Redis'],
+      addConnections: [],
+      removeConnections: [],
+    };
+    const raw: unknown = await repair.invoke(patch);
+    expect(typeof raw).toBe('string');
+    const outcome = JSON.parse(raw as string) as {
+      success: boolean;
+      appliedGraph: { items: Array<{ name: string }> };
+    };
+    expect(outcome.success).toBe(true);
+    const updated = http.put.mock.calls[0][1];
+    expect(updated.items.map((item) => item.name)).toEqual(['Orders', 'SQL']);
+    expect(outcome.appliedGraph.items.map((item) => item.name)).toEqual([
+      'Orders',
+      'SQL',
+    ]);
+    assertGeometry(updated);
+    const replay: unknown = await repair.invoke(patch);
+    const reused = JSON.parse(replay as string) as {
+      reused: boolean;
+      appliedGraph: unknown;
+    };
+    expect(reused.reused).toBe(true);
+    expect(reused.appliedGraph).toEqual(outcome.appliedGraph);
+    expect(http.put).toHaveBeenCalledTimes(1);
+    const requestsBeforeWrongTarget = http.get.mock.calls.length;
+    await expect(
+      repair.invoke({
+        ...patch,
+        designId: '6b9a2c6e-ece5-4c3f-8bf6-46ce65f6a0fa',
+      }),
+    ).rejects.toThrow('owned draft');
+    expect(http.get).toHaveBeenCalledTimes(requestsBeforeWrongTarget);
+  });
+
   it('rejects generation-only payload bloat and component-limit violations before writing', async () => {
     const { http, service } = harness();
     const [tool] = service.getAllTools('synthetic-token', 'create', {

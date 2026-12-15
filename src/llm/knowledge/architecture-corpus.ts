@@ -400,6 +400,231 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
     },
   },
   {
+    id: 'conditional-inventory',
+    title: 'Atomic conditional stock changes under concurrent checkout',
+    tags: ['inventory', 'stock', 'checkout', 'reservation', 'overselling'],
+    scale: 'any',
+    conditions: 'Several buyers can compete for the same remaining inventory.',
+    mechanism:
+      'Make availability checking and reservation one atomic conditional write or locked transaction. Require sufficient stock and check affected rows; retain reservation identity and state.',
+    flow: 'Checkout owner -> inventory owner -> conditional stock/reservation transaction; success -> durable reservation; failed condition -> explicit rejection.',
+    failure:
+      'Reading stock and later decrementing it independently permits concurrent buyers to oversell.',
+    intervention:
+      'Enforce the stock invariant in the authoritative transaction. Define reservation expiry/release transitions and retry whole transactions after serialization failures.',
+    tradeoff:
+      'Hot inventory rows contend; serializable execution can abort and require bounded retries.',
+    counterexample:
+      'A database transaction does not atomically include an external payment provider, and a cache counter is not automatically inventory authority.',
+    dependencies: [],
+    source: {
+      title: 'PostgreSQL 17: Transaction Isolation',
+      url: 'https://www.postgresql.org/docs/17/transaction-iso.html',
+      section:
+        'Concurrent conditional updates; serializable transaction retries',
+    },
+  },
+  {
+    id: 'provider-idempotency',
+    title: 'Stable provider operation keys across uncertain retries',
+    tags: ['payment', 'payments', 'charge', 'refund', 'checkout', 'billing'],
+    scale: 'any',
+    conditions:
+      'A payment/refund request can succeed remotely while its response is lost.',
+    mechanism:
+      'Persist a stable operation ID and unchanged parameters before the provider call. Reuse its idempotency key on uncertain retries; distinguish separate intended operations.',
+    flow: 'Payment owner -> durable pending operation; payment owner -> provider (stable key and parameters); uncertain response -> retry/reconcile the same operation.',
+    failure: 'A new key after a timeout can create another charge or refund.',
+    intervention:
+      'Track provider IDs and local operation state durably. Account for provider key retention and reconcile before retrying an old unknown operation as new.',
+    tradeoff:
+      'Provider idempotency has endpoint/version and retention limits; it is not a permanent application-wide exactly-once guarantee.',
+    counterexample:
+      'Stripe API v1 can replay a saved 500 response, and a pruned key may be treated as a new request.',
+    dependencies: ['payment-reconciliation'],
+    source: {
+      title: 'Stripe API: Idempotent requests',
+      url: 'https://docs.stripe.com/api/idempotent_requests',
+      section: 'Stable parameters, saved responses and key retention limits',
+    },
+  },
+  {
+    id: 'payment-reconciliation',
+    title: 'Verified unordered payment events and durable reconciliation',
+    tags: ['payment', 'payments', 'webhook', 'callbacks', 'refund', 'checkout'],
+    scale: 'any',
+    conditions:
+      'Provider callbacks can be delayed, duplicated, reordered or temporarily undeliverable.',
+    mechanism:
+      'Verify signatures on the raw request, durably record event identities, and apply legal idempotent state transitions. Retrieve provider objects to reconcile unknown or missing outcomes.',
+    flow: 'Provider -> verified webhook intake -> durable inbox; processor -> local payment state; reconciler -> provider status -> guarded local transition.',
+    failure:
+      'Arrival order and client redirects do not establish final payment state; a timeout is not proof of no charge.',
+    intervention:
+      'Expose authoritative pending/final status. Serialize payment/cancellation/refund decisions, retain audit state and reconcile stuck operations.',
+    tradeoff:
+      'Final resolution can be asynchronous and may need operational triage; reconciliation policies are application responsibilities.',
+    counterexample:
+      'Provider event timestamps alone are not duplicate detection or a total ordering, and acknowledging before durable acceptance can lose work.',
+    dependencies: ['idempotent-consumers'],
+    source: {
+      title: 'Stripe: Receive events in your webhook endpoint',
+      url: 'https://docs.stripe.com/webhooks',
+      section: 'Signature verification; event ordering; duplicate deliveries',
+    },
+  },
+  {
+    id: 'versioned-saves',
+    title: 'Revision-checked saves instead of silent lost updates',
+    tags: ['autosave', 'revision', 'version', 'conflict', 'tabs', 'editor'],
+    scale: 'any',
+    conditions:
+      'Concurrent clients can edit the same document from stale versions.',
+    mechanism:
+      'Send an expected revision with each save and compare it atomically at the authority. Commit a new revision only on a match; otherwise return a conflict rather than overwriting.',
+    flow: 'Client -> document owner (operations plus base revision); owner -> conditional revision write; conflict -> fetch/rebase or explicit user resolution.',
+    failure:
+      'Two individually valid saves can silently erase one another with unconditional last-write-wins.',
+    intervention:
+      'Persist operation IDs and acknowledged revisions for reconnect recovery. Bind export work to an immutable committed revision and its referenced assets.',
+    tradeoff:
+      'Conflicts need a defined merge/rebase policy; version checks alone do not provide collaborative merging or durable undo history.',
+    counterexample:
+      'A version field checked outside the write transaction does not prevent races; last-writer-wins multi-region reconciliation changes the guarantee.',
+    dependencies: ['object-authorization'],
+    source: {
+      title: 'AWS DynamoDB: Optimistic locking with version numbers',
+      url: 'https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBMapper.OptimisticLocking.html',
+      section:
+        'Conditional version checks; mismatches; global-table limitation',
+    },
+  },
+  {
+    id: 'resumable-assets',
+    title: 'Resumable object uploads with explicit completion and cleanup',
+    tags: ['multipart', 'resumable', 'upload', 'uploads', 'assets', 'large'],
+    scale: 'any',
+    conditions:
+      'Large image/file uploads can be interrupted or resumed across connections.',
+    mechanism:
+      'Track an upload ID, part numbers, checksums and completion manifest. Retry failed parts independently, verify final completion, and publish the asset reference only after validation.',
+    flow: 'Authorized client -> scoped multipart session -> object storage parts; completion -> validated object; document owner -> committed asset reference.',
+    failure:
+      'Restarting whole files wastes work; abandoned parts consume storage, and multipart ETags are not necessarily full-file MD5 hashes.',
+    intervention:
+      'Persist resumable session metadata, enforce ownership and quotas, reconcile uncertain completion, and abort abandoned uploads safely.',
+    tradeoff:
+      'Part/session bookkeeping and lifecycle cleanup are required; private storage needs explicit scoped delivery grants.',
+    counterexample:
+      'A signed upload URL alone is not resumability, and initiating an upload does not make an application asset complete.',
+    dependencies: ['object-authorization'],
+    source: {
+      title: 'Amazon S3: Multipart upload overview',
+      url: 'https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html',
+      section: 'Upload IDs, part retries, checksums, completion and abort',
+    },
+  },
+  {
+    id: 'worker-rendering',
+    title: 'Off-main-thread rendering with explicit image resource budgets',
+    tags: [
+      'editor',
+      'canvas',
+      'offscreen',
+      'bitmap',
+      'rendering',
+      'layers',
+      'undo',
+    ],
+    scale: 'any',
+    conditions:
+      'Heavy browser image rendering competes with interactive editing.',
+    mechanism:
+      'Use worker-capable OffscreenCanvas where supported, transfer ownership rather than clone unnecessarily, and bound decoded surfaces/work in flight. Dispose unused ImageBitmap resources.',
+    flow: 'UI edit operations -> rendering worker -> bounded render surface -> displayed frame; completed/superseded bitmap -> release resources.',
+    failure:
+      'Moving work to a worker alone does not bound memory, make image decoding free or provide an undo model.',
+    intervention:
+      'Use a bounded working set with tiles/previews where appropriate. Store reversible operations plus controlled checkpoints rather than a full-image copy per edit.',
+    tradeoff:
+      'Worker messaging, GPU/surface limits, feature support and context-loss recovery still need explicit handling.',
+    counterexample:
+      'OffscreenCanvas is not a complete image-editor architecture or an automatic high-resolution export/recovery mechanism.',
+    dependencies: [],
+    source: {
+      title: 'MDN: OffscreenCanvas',
+      url: 'https://developer.mozilla.org/en-US/docs/Web/API/OffscreenCanvas',
+      section:
+        'Worker rendering; transferable frames; ImageBitmap resource management',
+    },
+  },
+  {
+    id: 'client-reconciliation',
+    title: 'Authoritative simulation with prediction and input reconciliation',
+    tags: [
+      'game',
+      'gaming',
+      'multiplayer',
+      'prediction',
+      'reconciliation',
+      'arena',
+    ],
+    scale: 'any',
+    conditions:
+      'Interactive multiplayer controls must feel responsive without trusting client outcomes.',
+    mechanism:
+      'Clients sequence inputs and predict local movement; the server validates inputs and owns simulation state. Snapshots acknowledge processed inputs, allowing replay of only unacknowledged inputs.',
+    flow: 'Client -> authoritative match server (sequenced input); server -> client (state plus acknowledged sequence); client -> reconcile and replay pending inputs.',
+    failure:
+      'Blindly replacing predicted state with delayed snapshots produces jumps; accepting client-declared outcomes enables cheating.',
+    intervention:
+      'Bound pending input history and simulation work, handle corrections, and define reconnect/crash outcomes separately from normal reconciliation.',
+    tradeoff:
+      'Prediction can diverge and needs correction; it does not prove deterministic rollback or seamless server failover.',
+    counterexample:
+      'A database-backed CRUD API for every frame does not implement a responsive authoritative game loop.',
+    dependencies: [],
+    source: {
+      title:
+        'Gabriel Gambetta: Client-side prediction and server reconciliation',
+      url: 'https://www.gabrielgambetta.com/client-side-prediction-server-reconciliation.html',
+      section: 'Sequenced inputs; acknowledged state; replay and limitations',
+    },
+  },
+  {
+    id: 'entity-interpolation',
+    title:
+      'Independent simulation ticks and buffered remote-entity interpolation',
+    tags: [
+      'game',
+      'gaming',
+      'multiplayer',
+      'snapshots',
+      'interpolation',
+      'tick',
+    ],
+    scale: 'any',
+    conditions:
+      'Remote entities must move smoothly despite sparse or delayed server updates.',
+    mechanism:
+      'Run authoritative simulation on an explicit tick budget independent of input arrival. Render remote entities between buffered authoritative states while predicting the local player separately.',
+    flow: 'Received inputs -> bounded tick processing -> authoritative snapshots; snapshot buffer -> remote-entity interpolation; local controls -> prediction/reconciliation.',
+    failure:
+      'Waiting for every client or rendering only on snapshot arrival causes stalls or visibly discontinuous motion.',
+    intervention:
+      'Bound per-client input/output queues, prefer fresh replaceable snapshots over obsolete backlog, and measure tick/network delay.',
+    tradeoff:
+      'Interpolation adds deliberate visual delay; extrapolation can be wrong and lag compensation is a separate design decision.',
+    counterexample:
+      'An illustrative tick rate is not a universal capacity claim, and buffering does not itself recover a crashed match server.',
+    dependencies: ['client-reconciliation'],
+    source: {
+      title: 'Gabriel Gambetta: Entity interpolation',
+      url: 'https://www.gabrielgambetta.com/entity-interpolation.html',
+      section: 'Server time step; dead reckoning; buffered interpolation',
+    },
+  },
+  {
     id: 'bounded-recovery',
     title: 'Bounded retries, backpressure and operational evidence',
     tags: [

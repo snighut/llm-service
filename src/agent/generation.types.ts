@@ -35,6 +35,7 @@ export interface DesignToolRuntime {
   runId?: string;
   targetDesignId?: string;
   maxComponents?: number;
+  repairOnly?: boolean;
   trackWrite?: (write: Promise<unknown>) => void;
   onMutation?: (
     draft: GenerationDraft & { operation: 'create' | 'update' },

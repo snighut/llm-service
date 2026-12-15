@@ -60,6 +60,43 @@ const cases = [
     expected: ['hybrid-feed', 'social-graph'],
     forbidden: ['pull-feed'],
   },
+  {
+    id: 'uncertain-checkout',
+    query:
+      'Checkout for limited stock needs conditional inventory reservations, a stable payment idempotency key after an uncertain timeout, verified unordered webhooks, and reconciliation.',
+    expected: [
+      'conditional-inventory',
+      'provider-idempotency',
+      'payment-reconciliation',
+    ],
+    forbidden: [
+      'client-reconciliation',
+      'entity-interpolation',
+      'worker-rendering',
+    ],
+  },
+  {
+    id: 'editor-conflict-and-upload',
+    query:
+      'A private image editor needs revision checked autosave across two tabs, conflict recovery, resumable multipart asset uploads, and bounded offscreen worker rendering of large images.',
+    expected: ['versioned-saves', 'resumable-assets', 'worker-rendering'],
+    forbidden: [
+      'provider-idempotency',
+      'payment-reconciliation',
+      'entity-interpolation',
+    ],
+  },
+  {
+    id: 'game-responsiveness',
+    query:
+      'An authoritative multiplayer arena game needs client prediction, acknowledged input reconciliation, independent simulation ticks, bounded snapshots, and remote entity interpolation.',
+    expected: ['client-reconciliation', 'entity-interpolation'],
+    forbidden: [
+      'provider-idempotency',
+      'payment-reconciliation',
+      'worker-rendering',
+    ],
+  },
 ];
 
 async function evaluate() {
