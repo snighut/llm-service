@@ -7,6 +7,9 @@ import {
   UploadedFile,
   UseGuards,
   UseInterceptors,
+  Headers,
+  Res,
+  Logger,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
@@ -20,10 +23,13 @@ import { AnonymousLlmRateLimitGuard } from './anonymous-llm-rate-limit.guard';
 import { AttachmentAnswerService } from './attachment-answer.service';
 import { MAX_ATTACHMENT_BYTES } from './attachment.constants';
 import { AttachmentAnswerDto } from './dto/attachment-answer.dto';
+import type { Response } from 'express';
+import { startChatProgress } from './chat-progress';
 
 @ApiTags('llm')
 @Controller('llm')
 export class AttachmentAnswerController {
+  private readonly logger = new Logger(AttachmentAnswerController.name);
   constructor(private readonly attachments: AttachmentAnswerService) {}
 
   @Post('attachment-answer')
@@ -68,8 +74,38 @@ export class AttachmentAnswerController {
   async answer(
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body() dto: AttachmentAnswerDto,
+    @Headers('accept') accept: string | undefined,
+    @Res() res: Response,
   ) {
     if (!file) throw new BadRequestException('Choose an image or PDF');
-    return this.attachments.answer(file, dto.prompt, dto.history);
+    if (accept?.includes('text/event-stream')) {
+      const progress = startChatProgress(res);
+      let retrieving = false;
+      try {
+        const answer = await this.attachments.answer(
+          file,
+          dto.prompt,
+          dto.history,
+          {
+            signal: progress.signal,
+            onStatus: (phase) => {
+              retrieving = phase === 'retrieving';
+              progress.status(phase);
+            },
+          },
+        );
+        progress.complete(answer.response);
+      } catch {
+        if (progress.signal.aborted) return;
+        this.logger.warn('Grounded attachment chat failed');
+        progress.fail(
+          retrieving ? 'retrieval_unavailable' : 'attachment_failed',
+        );
+      }
+      return;
+    }
+    return res.json(
+      await this.attachments.answer(file, dto.prompt, dto.history),
+    );
   }
 }

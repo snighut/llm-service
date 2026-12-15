@@ -11,6 +11,12 @@ import {
 } from './provider';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { ChatHistoryMessage, historyMessages } from './chat-history';
+import type { ArchitectureEvidence } from './knowledge/architecture-knowledge';
+import {
+  CHAT_EVIDENCE_POLICY,
+  chatReferenceMessages,
+  chatReferenceFooter,
+} from './chat-grounding';
 
 @Injectable()
 export class LlmService {
@@ -56,29 +62,49 @@ export class LlmService {
     prompt: string,
     provider?: TextProvider,
     history: ChatHistoryMessage[] = [],
+    options: {
+      evidence?: ArchitectureEvidence;
+      signal?: AbortSignal;
+      reportStatus?: boolean;
+    } = {},
   ): Promise<Readable> {
     const selectedProvider = provider
       ? resolveTextProvider(provider)
       : llmProvider();
-    if (selectedProvider !== 'ollama' || history.length) {
+    if (selectedProvider !== 'ollama' || history.length || options.evidence) {
       const stream = await createTextModel(selectedProvider, {
         maxTokens: 1024,
         timeout: 120_000,
         maxRetries: 0,
       })
         .pipe(new StringOutputParser())
-        .stream([
-          new SystemMessage(
-            'You are a conversational assistant. You have no tools, shell, filesystem or infrastructure access. Respond with text only; never claim to execute actions.',
-          ),
-          ...historyMessages(history),
-          new HumanMessage(prompt),
-        ]);
+        .stream(
+          [
+            new SystemMessage(
+              'You are a conversational assistant. You have no tools, shell, filesystem or infrastructure access. Respond with text only; never claim to execute actions. ' +
+                CHAT_EVIDENCE_POLICY,
+            ),
+            ...historyMessages(history),
+            ...chatReferenceMessages(options.evidence),
+            new HumanMessage(prompt),
+          ],
+          { signal: options.signal },
+        );
+      const footer = chatReferenceFooter(options.evidence);
       return Readable.from(
         (async function* () {
+          let responding = false;
+          let hasContent = false;
           for await (const chunk of stream) {
+            if (chunk.trim()) hasContent = true;
+            if (!responding && options.reportStatus) {
+              yield 'event: status\ndata: {"phase":"responding"}\n\n';
+              responding = true;
+            }
+            if (!hasContent) throw new Error('Model returned an empty answer');
             yield `data: ${chunk.replace(/\n/g, '\ndata: ')}\n\n`;
           }
+          if (footer) yield `data: ${footer.replace(/\n/g, '\ndata: ')}\n\n`;
           yield 'data: [DONE]\n\n';
         })(),
       );

@@ -9,6 +9,7 @@ import {
   Query,
   UseGuards,
   HttpCode,
+  Headers,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import {
@@ -24,13 +25,20 @@ import { Logger } from '@nestjs/common';
 import { AnonymousLlmRateLimitGuard } from './anonymous-llm-rate-limit.guard';
 import { ChatStreamDto } from './dto/chat-request.dto';
 import { prepareChatHistory } from './chat-history';
+import { RagService } from './rag.service';
+import { chatRetrievalQuery } from './chat-grounding';
+import type { Readable } from 'node:stream';
+import { startChatProgress } from './chat-progress';
 
 @ApiTags('llm')
 @Controller('llm')
 export class LlmController {
   private readonly logger = new Logger(LlmController.name);
 
-  constructor(private readonly llmService: LlmService) {}
+  constructor(
+    private readonly llmService: LlmService,
+    private readonly ragService: RagService,
+  ) {}
 
   @Get('health')
   @ApiOperation({ summary: 'Health check endpoint' })
@@ -45,23 +53,52 @@ export class LlmController {
   @ApiOperation({
     summary: 'Stream a response with bounded conversation history',
   })
-  async streamConversation(@Body() dto: ChatStreamDto, @Res() res: Response) {
+  async streamConversation(
+    @Body() dto: ChatStreamDto,
+    @Res() res: Response,
+    @Headers('x-chat-progress') progressHeader?: string,
+  ) {
     const context = prepareChatHistory(dto.prompt, dto.history);
-    const stream = await this.llmService.streamTokens(
-      dto.prompt,
-      dto.provider,
-      context.history,
-    );
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('X-Chat-History-Dropped', context.droppedMessages);
-    stream.once('error', (error: Error) => {
-      this.logger.error('Conversation stream failed');
-      res.destroy(error);
+    const reportStatus = progressHeader === '1';
+    const progress = startChatProgress(res, reportStatus);
+    let stream: Readable | undefined;
+    let retrieving = true;
+    progress.signal.addEventListener('abort', () => stream?.destroy(), {
+      once: true,
     });
-    res.on('close', () => stream.destroy());
-    stream.pipe(res);
+    progress.status('retrieving');
+    try {
+      const evidence = await this.ragService.getArchitectureEvidence(
+        chatRetrievalQuery(dto.prompt, context.history),
+        progress.signal,
+      );
+      if (res.destroyed) return;
+      retrieving = false;
+      progress.status('sending');
+      progress.status('waiting');
+      stream = await this.llmService.streamTokens(
+        dto.prompt,
+        dto.provider,
+        context.history,
+        { evidence, signal: progress.signal, reportStatus },
+      );
+      if (res.destroyed) {
+        stream.destroy();
+        return;
+      }
+      stream.once('error', () => {
+        this.logger.error('Conversation stream failed');
+        progress.fail('inference_failed');
+      });
+      stream.pipe(res);
+    } catch {
+      if (progress.signal.aborted) return;
+      this.logger.warn(
+        retrieving ? 'Chat retrieval unavailable' : 'Chat model unavailable',
+      );
+      progress.fail(retrieving ? 'retrieval_unavailable' : 'inference_failed');
+    }
   }
 
   @Post('validate')
