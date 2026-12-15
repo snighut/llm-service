@@ -2,6 +2,23 @@ import { z } from 'zod';
 
 const text = z.string().trim().min(1).max(1000);
 const strings = z.array(text).max(40);
+const criticalFlowSchema = z.object({
+  name: z.string().trim().min(1).max(64),
+  invariant: z.string().trim().min(1).max(200),
+  authority: z.string().trim().min(1).max(80),
+  enforcement: z.string().trim().min(1).max(200),
+  steps: z
+    .array(
+      z.object({
+        from: z.string().trim().min(1).max(64),
+        to: z.string().trim().min(1).max(64),
+        action: z.string().trim().min(1).max(80),
+      }),
+    )
+    .min(1)
+    .max(8),
+  recovery: z.string().trim().min(1).max(200),
+});
 
 export const designComponentTypeSchema = z.enum([
   'api-gateway',
@@ -73,6 +90,16 @@ export function generationGraphSchema(maxComponents: number) {
                   limitations: clause.max(80),
                   alternatives: clause.max(80),
                   scalingPlan: clause,
+                  flowContracts: z
+                    .array(
+                      criticalFlowSchema.omit({ authority: true, steps: true }),
+                    )
+                    .max(4)
+                    .optional(),
+                  localOperations: z
+                    .array(z.string().trim().min(1).max(80))
+                    .max(32)
+                    .optional(),
                 })
                 .strict(),
             })
@@ -145,28 +172,7 @@ export const blueprintSchema = z.object({
       }),
     )
     .max(20),
-  criticalFlows: z
-    .array(
-      z.object({
-        name: z.string().trim().min(1).max(64),
-        invariant: z.string().trim().min(1).max(200),
-        authority: z.string().trim().min(1).max(80),
-        enforcement: z.string().trim().min(1).max(200),
-        steps: z
-          .array(
-            z.object({
-              from: z.string().trim().min(1).max(64),
-              to: z.string().trim().min(1).max(64),
-              action: z.string().trim().min(1).max(80),
-            }),
-          )
-          .min(1)
-          .max(8),
-        recovery: z.string().trim().min(1).max(200),
-      }),
-    )
-    .min(1)
-    .max(4),
+  criticalFlows: z.array(criticalFlowSchema).min(1).max(4),
   recommendedDesignTypes: strings,
 });
 

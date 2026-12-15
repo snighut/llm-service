@@ -56,13 +56,12 @@ interface CreateDesignItem {
   context?: unknown;
 }
 
-interface EnrichedItemContext {
-  purpose: string;
+type GeneratedItemContext = z.infer<
+  ReturnType<typeof generationGraphSchema>
+>['items'][number]['context'];
+type EnrichedItemContext = Omit<GeneratedItemContext, 'mechanisms'> & {
   mechanisms?: string[];
-  limitations: string;
-  alternatives: string;
-  scalingPlan: string;
-}
+};
 
 interface CreateDesignConnection {
   from: string;
@@ -2023,7 +2022,7 @@ export class DesignToolsService {
     const record = input as Record<string, unknown>;
 
     const readString = (
-      key: keyof Omit<EnrichedItemContext, 'mechanisms'>,
+      key: 'purpose' | 'limitations' | 'alternatives' | 'scalingPlan',
     ): string => {
       const value = record[key];
       return typeof value === 'string' && value.trim().length > 0
@@ -2039,6 +2038,15 @@ export class DesignToolsService {
       }
       mechanisms = parsed.data;
     }
+    const metadata = generationGraphSchema(40)
+      .shape.items.element.shape.context.pick({
+        flowContracts: true,
+        localOperations: true,
+      })
+      .parse({
+        flowContracts: record.flowContracts,
+        localOperations: record.localOperations,
+      });
 
     return {
       purpose: readString('purpose'),
@@ -2046,6 +2054,12 @@ export class DesignToolsService {
       limitations: readString('limitations'),
       alternatives: readString('alternatives'),
       scalingPlan: readString('scalingPlan'),
+      ...(metadata.flowContracts !== undefined
+        ? { flowContracts: metadata.flowContracts }
+        : {}),
+      ...(metadata.localOperations !== undefined
+        ? { localOperations: metadata.localOperations }
+        : {}),
     };
   }
 

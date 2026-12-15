@@ -87,6 +87,35 @@ const cases = [
     ],
   },
   {
+    id: 'cancel-payment-race',
+    query:
+      'A checkout cancel request races a pending payment and delayed provider success. Decide when cancellation is legal, when refund compensation is needed, and how the unknown outcome recovers.',
+    expected: [
+      'payment-lifecycle',
+      'provider-idempotency',
+      'payment-reconciliation',
+    ],
+    forbidden: ['atomic-effect-ledger', 'revision-pinned-jobs'],
+  },
+  {
+    id: 'pinned-export-recovery',
+    query:
+      'An image editor export worker crashes after writing output. Retry the durable job at its pinned revision without allowing a stale leased attempt to overwrite the winning result.',
+    expected: ['revision-pinned-jobs', 'versioned-saves'],
+    forbidden: ['payment-lifecycle', 'atomic-effect-ledger'],
+  },
+  {
+    id: 'duplicate-result-rewards',
+    query:
+      'An authoritative multiplayer match result is replayed after a reward consumer crash. Commit a unique effect ledger and player progression together so duplicate results cannot award rewards twice.',
+    expected: [
+      'atomic-effect-ledger',
+      'durable-publication',
+      'idempotent-consumers',
+    ],
+    forbidden: ['payment-lifecycle', 'revision-pinned-jobs'],
+  },
+  {
     id: 'game-responsiveness',
     query:
       'An authoritative multiplayer arena game needs client prediction, acknowledged input reconciliation, independent simulation ticks, bounded snapshots, and remote entity interpolation.',

@@ -474,6 +474,39 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
     },
   },
   {
+    id: 'payment-lifecycle',
+    title: 'State-dependent cancellation versus compensating refunds',
+    tags: [
+      'payment',
+      'checkout',
+      'cancel',
+      'cancellation',
+      'pending',
+      'refund',
+    ],
+    scale: 'any',
+    conditions:
+      'Cancellation can race an asynchronous payment whose provider outcome is still unknown.',
+    mechanism:
+      'Persist cancel_requested separately from provider-confirmed canceled. Serialize local decisions by operation/order ID and version; reconcile the provider object before choosing a legal cancellation or a separately keyed refund.',
+    flow: 'Owner -> guarded cancel request; payment owner -> provider cancel/status; confirmed success -> fulfillment or durable refund intent; unknown outcome -> pending status and reconciliation.',
+    failure:
+      'A local timeout or cancel click cannot prove no money moved. A succeeded payment cannot simply be relabeled canceled.',
+    intervention:
+      'Define legal local/provider state transitions. Preserve unresolved intent and reservation policy; apply release or compensation once, with an explicit late-success outcome.',
+    tradeoff:
+      'Cancellation windows depend on provider and payment method; some processing payments cannot be canceled. Refund completion can itself be asynchronous.',
+    counterexample:
+      'Returning canceled immediately, releasing stock on every confirmation, or retrying a refund with a new operation key does not resolve the race.',
+    dependencies: ['provider-idempotency', 'payment-reconciliation'],
+    source: {
+      title: 'Stripe: PaymentIntent lifecycle',
+      url: 'https://docs.stripe.com/payments/paymentintents/lifecycle',
+      section:
+        'Processing; succeeded; canceled and payment-method-specific limits',
+    },
+  },
+  {
     id: 'versioned-saves',
     title: 'Revision-checked saves instead of silent lost updates',
     tags: ['autosave', 'revision', 'version', 'conflict', 'tabs', 'editor'],
@@ -490,7 +523,7 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
     tradeoff:
       'Conflicts need a defined merge/rebase policy; version checks alone do not provide collaborative merging or durable undo history.',
     counterexample:
-      'A version field checked outside the write transaction does not prevent races; last-writer-wins multi-region reconciliation changes the guarantee.',
+      'A version checked outside the write transaction does not prevent races. Revision checks do not require separate version/undo microservices or provide collaborative merging.',
     dependencies: ['object-authorization'],
     source: {
       title: 'AWS DynamoDB: Optimistic locking with version numbers',
@@ -525,6 +558,36 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
     },
   },
   {
+    id: 'revision-pinned-jobs',
+    title: 'Durable revision-pinned exports with guarded completion',
+    tags: ['editor', 'export', 'worker', 'crash', 'revision', 'jobs'],
+    scale: 'any',
+    conditions:
+      'An export or other long-running job can be retried after worker failure while its source document continues changing.',
+    mechanism:
+      'Persist jobId, immutable input revision/asset versions and pending state before dispatch. Claim a bounded lease/attempt token; only the current attempt may conditionally commit the winning result pointer.',
+    flow: 'Job owner -> durable pinned job; dispatcher -> queue -> worker; worker -> pinned document/assets -> attempt-specific output; guarded job completion -> authorized status/result read.',
+    failure:
+      'Workers can overlap after a lease expires or crash after writing output but before acknowledgment. A visibility timeout is not exclusive execution or exactly-once completion.',
+    intervention:
+      'Renew bounded leases, retry the same job/input, commit completion before acknowledging, and reconcile or clean orphan attempt outputs. Define retry limits, cancellation races and dead-letter triage.',
+    tradeoff:
+      'Immutable inputs consume retention space and stale attempts may waste compute. Queue visibility controls redelivery, not database fencing or private-result authorization.',
+    counterexample:
+      'An export worker reading the latest document on retry, or writing to one shared output key without a guarded winner, can return the wrong revision or overwrite a newer result.',
+    dependencies: [
+      'versioned-saves',
+      'idempotent-consumers',
+      'object-authorization',
+    ],
+    source: {
+      title: 'Amazon SQS: Visibility timeout',
+      url: 'https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html',
+      section:
+        'Redelivery; duplicate processing; bounded lease extensions and failure handling',
+    },
+  },
+  {
     id: 'worker-rendering',
     title: 'Off-main-thread rendering with explicit image resource budgets',
     tags: [
@@ -540,8 +603,8 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
     conditions:
       'Heavy browser image rendering competes with interactive editing.',
     mechanism:
-      'Use worker-capable OffscreenCanvas where supported, transfer ownership rather than clone unnecessarily, and bound decoded surfaces/work in flight. Dispose unused ImageBitmap resources.',
-    flow: 'UI edit operations -> rendering worker -> bounded render surface -> displayed frame; completed/superseded bitmap -> release resources.',
+      'Use an in-browser rendering worker with OffscreenCanvas where supported, transfer rather than clone unnecessarily, and bound decoded surfaces/work in flight. Dispose unused ImageBitmap resources.',
+    flow: 'UI edit operations -> in-browser rendering worker -> bounded render surface -> displayed frame; completed/superseded bitmap -> release resources.',
     failure:
       'Moving work to a worker alone does not bound memory, make image decoding free or provide an undo model.',
     intervention:
@@ -549,7 +612,7 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
     tradeoff:
       'Worker messaging, GPU/surface limits, feature support and context-loss recovery still need explicit handling.',
     counterexample:
-      'OffscreenCanvas is not a complete image-editor architecture or an automatic high-resolution export/recovery mechanism.',
+      'A browser worker is not automatically a deployed backend service. A server export needs a stated renderer/runtime; OffscreenCanvas alone supplies neither durable jobs nor crash recovery.',
     dependencies: [],
     source: {
       title: 'MDN: OffscreenCanvas',
@@ -622,6 +685,32 @@ export const ARCHITECTURE_PATTERNS: readonly ArchitecturePattern[] = [
       title: 'Gabriel Gambetta: Entity interpolation',
       url: 'https://www.gabrielgambetta.com/entity-interpolation.html',
       section: 'Server time step; dead reckoning; buffered interpolation',
+    },
+  },
+  {
+    id: 'atomic-effect-ledger',
+    title: 'Atomic result deduplication and durable reward effects',
+    tags: ['game', 'gaming', 'multiplayer', 'result', 'progression', 'rewards'],
+    scale: 'any',
+    conditions:
+      'A trusted result can be replayed and must update durable balances or progression without applying its effect twice.',
+    mechanism:
+      'Use a non-null unique effect key such as (matchId, playerId, rewardKind). Insert the effect ledger row and update progression in the SAME database transaction; only a newly inserted effect may change the balance.',
+    flow: 'Trusted result producer -> durable result publication -> reward consumer -> unique ledger insert plus progression update transaction; commit -> acknowledgment or status projection.',
+    failure:
+      'Recording processed before the reward can lose the reward on crash; recording it afterward can award twice. Nullable uniqueness keys may admit duplicates.',
+    intervention:
+      'Keep result identity and authority durable, make replay return the existing outcome, and reconcile unpublished/unapplied results. Define what happens when a match crashes before a trustworthy final result exists.',
+    tradeoff:
+      'Cross-store ledger and progression writes are not one local transaction. External rewards need their own operation keys or compensation; retention must cover replay.',
+    counterexample:
+      'An idempotent worker label or a check-then-increment outside one transaction does not prevent duplicate rewards, and clients cannot declare authoritative wins.',
+    dependencies: ['durable-publication', 'idempotent-consumers'],
+    source: {
+      title: 'PostgreSQL 17: Unique and not-null constraints',
+      url: 'https://www.postgresql.org/docs/17/ddl-constraints.html',
+      section:
+        'Composite uniqueness; null behavior; application pattern combined with transactional effects',
     },
   },
   {

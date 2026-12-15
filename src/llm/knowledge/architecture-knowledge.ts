@@ -293,8 +293,24 @@ export function buildEvidence(
   }
   const allowed = ARCHITECTURE_PATTERNS.filter((card) => {
     if (
-      ['provider-idempotency', 'payment-reconciliation'].includes(card.id) &&
+      [
+        'provider-idempotency',
+        'payment-reconciliation',
+        'payment-lifecycle',
+      ].includes(card.id) &&
       !/\b(payments?|checkout|billing|refunds?|charg\w*|webhooks?|callbacks?)\b/i.test(
+        query,
+      )
+    )
+      return false;
+    if (
+      card.id === 'revision-pinned-jobs' &&
+      !/\b(exports?|pinned|immutable|leased?|jobs?)\b/i.test(query)
+    )
+      return false;
+    if (
+      card.id === 'atomic-effect-ledger' &&
+      !/\b(rewards?|progression|ledger|loyalty|result replay|replayed results?)\b/i.test(
         query,
       )
     )

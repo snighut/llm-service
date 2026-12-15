@@ -11,6 +11,8 @@ import { GenerationRepairError } from './generation-repair';
 import { createChatModel, llmProvider } from '../llm/provider';
 import { plainToInstance } from 'class-transformer';
 import { GenerateDesignDto } from './dto/generate-design.dto';
+import { HttpService } from '@nestjs/axios';
+import { of } from 'rxjs';
 
 const mockModelInvoke = jest.fn<
   Promise<{ content: string }>,
@@ -110,6 +112,7 @@ describe('design generation orchestration', () => {
     jest.clearAllMocks();
     delete process.env.DESIGN_LLM_PROVIDER;
     delete process.env.DESIGN_TARGETED_REPAIR_ENABLED;
+    delete process.env.DESIGN_COMPILE_FLOWS;
     mockModelInvoke
       .mockReset()
       .mockResolvedValue({ content: JSON.stringify(blueprint) });
@@ -465,6 +468,176 @@ describe('design generation orchestration', () => {
     }
   });
 
+  it.each([
+    { refine: false, regress: false },
+    { refine: true, regress: false },
+    { refine: true, regress: true },
+  ])(
+    'compiles and persists without a designer model, refinement=$refine, restoration=$regress',
+    async ({ refine, regress }) => {
+      process.env.DESIGN_COMPILE_FLOWS = 'true';
+      const plan = {
+        ...blueprint,
+        name: 'Owned todo plan',
+        criticalFlows: blueprint.criticalFlows.map((flow) => ({
+          ...flow,
+          steps: [
+            {
+              from: 'User',
+              to: 'User',
+              action: 'Keep bounded unacknowledged edits',
+            },
+            ...flow.steps,
+          ],
+        })),
+        components: [
+          { name: 'User', type: 'web-app' },
+          { name: 'Todo API', type: 'microservice' },
+          { name: 'Todo Database', type: 'database' },
+        ].map((item) => ({
+          ...item,
+          context: {
+            purpose: 'Manage owner-scoped todos',
+            mechanisms: ['Check ownerId and revision on writes'],
+            limitations: 'Single-store transactions',
+            alternatives: 'Explicit collaborative merging',
+            scalingPlan: 'Measure load before scaling',
+          },
+        })),
+      };
+      const refined = {
+        ...plan,
+        criticalFlows: plan.criticalFlows.map((flow) => ({
+          ...flow,
+          recovery:
+            'Reconcile committed revision and replay unacknowledged operation IDs',
+        })),
+      };
+      mockModelInvoke
+        .mockReset()
+        .mockResolvedValueOnce({ content: JSON.stringify(plan) })
+        .mockResolvedValueOnce({ content: JSON.stringify(refined) });
+      let saved: Record<string, unknown> = {};
+      const http = {
+        post: jest.fn((_url: string, payload: Record<string, unknown>) => {
+          saved = { ...payload, id: designId };
+          return of({ data: saved });
+        }),
+        get: jest.fn(() => of({ data: saved })),
+        put: jest.fn((_url: string, payload: Record<string, unknown>) => {
+          saved = { ...payload, id: designId };
+          return of({ data: saved });
+        }),
+      };
+      const module = await Test.createTestingModule({
+        providers: [
+          AgentService,
+          AgentTraceService,
+          DesignToolsService,
+          { provide: HttpService, useValue: http },
+          { provide: RagService, useValue: rag },
+        ],
+      }).compile();
+      const compiledService = module.get(AgentService);
+      compiledService['validateDesignAgainstRequirements'] = jest
+        .fn()
+        .mockResolvedValueOnce(
+          refine ? { ...validation, passed: false, score: 60 } : validation,
+        )
+        .mockResolvedValue(
+          regress ? { ...validation, passed: false, score: 50 } : validation,
+        );
+      const result = await compiledService.generateDesign(
+        {
+          query: 'Design owner-scoped todos',
+          options: { maxRefinementCycles: refine ? 1 : 0 },
+        },
+        'synthetic-nonworking-token',
+        userId,
+      );
+      expect(result.status).toBe(regress ? 'draft' : 'validated');
+      expect(result.designId).toBe(designId);
+      expect(mockDesignerInvoke).not.toHaveBeenCalled();
+      expect(mockModelInvoke).toHaveBeenCalledTimes(refine ? 2 : 1);
+      expect(http.post).toHaveBeenCalledTimes(1);
+      for (const [url] of http.put.mock.calls) {
+        expect(url.endsWith(`/api/v1/designs/${designId}`)).toBe(true);
+      }
+      if (refine) {
+        const replanningPrompt = String(mockModelInvoke.mock.calls[1][0]);
+        expect(replanningPrompt).toContain('Design owner-scoped todos');
+        expect(replanningPrompt).toContain('"score":60');
+        expect(replanningPrompt).toContain('Commit owner-scoped todo');
+      }
+      const persisted = await module
+        .get(DesignToolsService)
+        .fetchDesignById('synthetic-nonworking-token', designId);
+      const items = compiledService['readDesignItems'](persisted);
+      expect(items.find((item) => item.name === 'User')?.context).toMatchObject(
+        {
+          localOperations: ['Keep bounded unacknowledged edits'],
+        },
+      );
+      expect(
+        items.find((item) => item.name === 'Todo Database')?.context,
+      ).toMatchObject({
+        flowContracts: [
+          {
+            recovery:
+              refine && !regress
+                ? refined.criticalFlows[0].recovery
+                : plan.criticalFlows[0].recovery,
+          },
+        ],
+      });
+      expect(persisted.context).toMatchObject({
+        architectureBlueprint: {
+          criticalFlows: [
+            {
+              recovery:
+                refine && !regress
+                  ? refined.criticalFlows[0].recovery
+                  : plan.criticalFlows[0].recovery,
+            },
+          ],
+        },
+      });
+      expect(compiledService['readDesignConnections'](persisted)).toEqual([
+        { from: 'User', to: 'Todo API', label: 'Save authenticated todo' },
+        {
+          from: 'Todo API',
+          to: 'Todo Database',
+          label: 'Commit owner-scoped todo',
+        },
+      ]);
+    },
+  );
+
+  it('rejects invalid compiled plans after one corrective response without creating any mutation tools', async () => {
+    process.env.DESIGN_COMPILE_FLOWS = 'true';
+    const invalid = {
+      ...blueprint,
+      name: 'Unresolved plan',
+      components: [],
+    };
+    mockModelInvoke.mockResolvedValue({ content: JSON.stringify(invalid) });
+    await expect(
+      service.generateDesign(
+        { query: 'Design owner-scoped todos' },
+        'synthetic-nonworking-token',
+        userId,
+      ),
+    ).rejects.toMatchObject({
+      name: 'GenerationError',
+      cancelled: false,
+      designId: undefined,
+    });
+    expect(mockModelInvoke).toHaveBeenCalledTimes(2);
+    expect(mockDesignerInvoke).not.toHaveBeenCalled();
+    expect(tools.getAllTools).not.toHaveBeenCalled();
+    expect(tools.attachDesignContext).not.toHaveBeenCalled();
+  });
+
   it('does not create a draft when the planner omits concrete critical flows', async () => {
     mockModelInvoke.mockResolvedValue({
       content: JSON.stringify({ ...blueprint, criticalFlows: [] }),
@@ -498,6 +671,62 @@ describe('design generation orchestration', () => {
       ]),
     );
   });
+
+  it.each(['microservice', 'container', 'server', 'lambda'])(
+    'accepts a direct client-to-%s API without inventing a required gateway',
+    (type) => {
+      const context = (purpose: string) => ({
+        purpose,
+        mechanisms: ['Owner-scoped todo writes'],
+        limitations: 'Single-store transaction boundary',
+        alternatives: 'Managed relational storage',
+        scalingPlan: 'Measure load before scaling',
+      });
+      const report = service['evaluateDesignSemantics'](
+        'Design a todo app',
+        {
+          ...blueprint,
+          apis: [
+            {
+              name: 'Save todo',
+              method: 'PUT',
+              path: '/todos/:id',
+              purpose: 'Manage todos',
+            },
+          ],
+        },
+        {
+          items: [
+            {
+              name: 'User',
+              type: 'web-app',
+              context: context('Manage todos'),
+            },
+            { name: 'Todo API', type, context: context('Manage todos') },
+            {
+              name: 'Todo Database',
+              type: 'database',
+              context: context('Persist todos'),
+            },
+          ],
+          connections: [
+            { from: 'User', to: 'Todo API', label: 'Manage todos' },
+            {
+              from: 'Todo API',
+              to: 'Todo Database',
+              label: 'Commit owner-scoped todos',
+            },
+          ],
+        },
+        service['buildContextDossier']('Design a todo app', ''),
+      );
+      expect(report.missingRequirements).toEqual([]);
+      expect(report.criticalIssueCount).toBe(0);
+      expect(report.recommendations.join(' ')).not.toContain(
+        'Add an API Gateway',
+      );
+    },
+  );
 
   it('repairs critical structural failures before spending a model validation call', async () => {
     service['validateDesignAgainstRequirements'] =

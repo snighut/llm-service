@@ -251,6 +251,7 @@ test('real designer executor uses one mutation call and propagates failed writes
 
 test('Qwen planner sends a constrained schema and repairs the actual invalid fields', async (t) => {
   const blueprint = {
+    name: 'Synthetic records',
     actors: ['Synthetic user'],
     functionalRequirements: ['Manage synthetic records'],
     nonFunctionalRequirements: [],
@@ -267,6 +268,16 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
       recovery: 'Read committed state after reconnecting',
     }],
     recommendedDesignTypes: ['microservice'],
+    components: ['Record API', 'Record Store'].map((name, index) => ({
+      name, type: index === 0 ? 'microservice' : 'database',
+      context: {
+        purpose: 'Save owner-scoped records',
+        mechanisms: ['Compare ownerId and record revision atomically'],
+        limitations: 'Single-store transactions',
+        alternatives: 'Explicit collaborative merging',
+        scalingPlan: 'Measure load before scaling',
+      },
+    })),
   };
   const invalidBlueprint = { ...blueprint, actors: [], criticalFlows: [] };
   const requests = [];
@@ -297,19 +308,37 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
   process.env.QWEN_MODEL = 'synthetic-qwen';
   const { AgentService } = require('../dist/src/agent/agent.service');
   const { AgentTraceService } = require('../dist/src/agent/agent-trace.service');
-  const { blueprintSchema } = require('../dist/src/agent/generation.schemas');
-  const service = new AgentService({}, {}, new AgentTraceService());
-  const result = await service.invokeJsonPrompt('Create a synthetic architecture blueprint as JSON.', blueprintSchema);
+  const { DesignToolsService } = require('../dist/src/agent/tools/design-tools.service');
+  const { compileBlueprint } = require('../dist/src/agent/generation-plan');
+  let saved;
+  let writes = 0;
+  let mutations = 0;
+  let rejectWrite = false;
+  const tools = new DesignToolsService({
+    post(_url, payload) {
+      writes++;
+      if (rejectWrite) throw Error('Synthetic private transport detail');
+      saved = { ...payload, id: '3b4df01e-a701-48bd-8f71-c87f9d73594b' };
+      return of({ data: saved });
+    },
+  });
+  const service = new AgentService(tools, {}, new AgentTraceService());
+  const result = await service.generateBlueprint(
+    'Create a synthetic architecture blueprint as JSON.', '',
+    { explicitQuestions: [], domainSignals: [], mustHaveCapabilities: [], riskHotspots: [], ragInsights: [], expectations: [] },
+    {}, { maxComponents: 14 },
+  );
   assert.deepEqual(result, blueprint);
   assert.equal(requests.length, 2);
   for (const request of requests) {
-    assert.equal(request.max_tokens, 4096);
+    assert.equal(request.max_tokens, 8192);
     const format = request.response_format;
     assert.equal(format.type, 'json_schema');
     assert.equal(format.json_schema.strict, true);
     assert.equal(format.json_schema.schema.properties.actors.minItems, 1);
     assert.ok(format.json_schema.schema.required.includes('functionalRequirements'));
     assert.ok(format.json_schema.schema.required.includes('criticalFlows'));
+    assert.equal(format.json_schema.schema.properties.components.maxItems, 14);
   }
   const repair = requests[1].messages.at(-1).content;
   assert.ok(repair.includes(JSON.stringify({
@@ -317,6 +346,34 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
     issues: [
       { code: 'too_small', path: ['actors'] },
       { code: 'too_small', path: ['criticalFlows'] },
+      { code: 'custom', path: ['components', 0, 'name'], message: 'Each component must participate in an interaction; keep local algorithms inside their owning component.' },
+      { code: 'custom', path: ['components', 1, 'name'], message: 'Each component must participate in an interaction; keep local algorithms inside their owning component.' },
     ],
   })));
+  const graph = compileBlueprint(result, 14);
+  const runtime = {
+    runId: 'synthetic-compiled-run', userId: 'synthetic-user',
+    onMutation() { mutations++; },
+  };
+  await service.persistCompiledGraph('synthetic-nonworking-token', graph, runtime);
+  assert.equal(writes, 1);
+  assert.equal(mutations, 1);
+  assert.equal(requests.length, 2);
+  assert.equal(saved.items.find(item => item.name === 'Record Store').context.flowContracts[0].enforcement,
+    blueprint.criticalFlows[0].enforcement);
+  rejectWrite = true;
+  await assert.rejects(
+    service.persistCompiledGraph('synthetic-nonworking-token', graph, runtime),
+    { message: 'Failed to create design' },
+  );
+  assert.equal(writes, 2);
+  assert.equal(mutations, 1);
+  assert.equal(requests.length, 2);
+  const cancelled = new AbortController();
+  cancelled.abort();
+  await assert.rejects(service.persistCompiledGraph(
+    'synthetic-nonworking-token', graph, { ...runtime, signal: cancelled.signal },
+  ));
+  assert.equal(writes, 2);
+  assert.equal(mutations, 1);
 });
