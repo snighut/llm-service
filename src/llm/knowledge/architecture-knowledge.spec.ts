@@ -271,4 +271,66 @@ describe('source-backed architecture knowledge', () => {
     expect(facets.join(' ')).toContain('outbox CDC');
     expect(facets.length).toBeLessThanOrEqual(4);
   });
+
+  it('retrieves lifecycle, pinned-job and atomic-effect guidance only for applicable failures', () => {
+    const candidates = hits([
+      'payment-lifecycle',
+      'revision-pinned-jobs',
+      'atomic-effect-ledger',
+      'provider-idempotency',
+      'payment-reconciliation',
+      'versioned-saves',
+      'client-reconciliation',
+      'entity-interpolation',
+      'cache-aside',
+    ]);
+    const cases = [
+      {
+        query:
+          'Checkout cancel races a pending payment requiring refund reconciliation',
+        expected: [
+          'payment-lifecycle',
+          'provider-idempotency',
+          'payment-reconciliation',
+        ],
+        forbidden: ['revision-pinned-jobs', 'atomic-effect-ledger'],
+      },
+      {
+        query:
+          'Image editor export worker crash with a durable job pinned to an immutable document revision',
+        expected: [
+          'revision-pinned-jobs',
+          'versioned-saves',
+          'object-authorization',
+        ],
+        forbidden: ['payment-lifecycle', 'atomic-effect-ledger'],
+      },
+      {
+        query:
+          'Multiplayer result replay must atomically deduplicate player progression rewards',
+        expected: [
+          'atomic-effect-ledger',
+          'durable-publication',
+          'idempotent-consumers',
+        ],
+        forbidden: ['payment-lifecycle', 'revision-pinned-jobs'],
+      },
+      {
+        query: 'A cache outage must not lose saved product records',
+        expected: ['cache-aside'],
+        forbidden: [
+          'payment-lifecycle',
+          'revision-pinned-jobs',
+          'atomic-effect-ledger',
+        ],
+      },
+    ];
+    for (const test of cases) {
+      const evidence = buildEvidence(test.query, [candidates], fingerprint);
+      const ids = evidence.citations.map((citation) => citation.patternId);
+      expect(ids).toEqual(expect.arrayContaining(test.expected));
+      for (const id of test.forbidden) expect(ids).not.toContain(id);
+      expect(evidence.context.length).toBeLessThanOrEqual(7200);
+    }
+  });
 });
