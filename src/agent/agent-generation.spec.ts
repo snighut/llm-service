@@ -7,6 +7,7 @@ import { RagService } from '../llm/rag.service';
 import { blueprintSchema } from './generation.schemas';
 import type { DesignToolRuntime, GenerationProgress } from './generation.types';
 import { GenerationError } from './generation.error';
+import { GenerationRepairError } from './generation-repair';
 import { createChatModel, llmProvider } from '../llm/provider';
 import { plainToInstance } from 'class-transformer';
 import { GenerateDesignDto } from './dto/generate-design.dto';
@@ -121,6 +122,100 @@ describe('design generation orchestration', () => {
       .fn()
       .mockResolvedValue(validation);
   });
+
+  it('corrects one invalid targeted repair before writing using the actual rejection diagnostics', async () => {
+    service['validateDesignAgainstRequirements'] = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ...validation,
+        passed: false,
+        score: 0,
+        recommendations: ['Fix the missing storage path'],
+      })
+      .mockResolvedValue(validation);
+    let calls = 0;
+    mockDesignerInvoke.mockImplementation(() => {
+      calls++;
+      if (calls === 2)
+        return Promise.reject(
+          new GenerationRepairError([
+            {
+              code: 'duplicate_connection',
+              message: 'Omit the existing labeled connection',
+            },
+            {
+              code: 'component_limit',
+              message: 'Adding at capacity requires an explicit removal',
+            },
+          ]),
+        );
+      toolRuntime.onMutation?.({
+        ...draft,
+        operation: calls === 1 ? 'create' : 'update',
+      });
+      return Promise.resolve({ output: 'Saved', intermediateSteps: [] });
+    });
+    const result = await service.generateDesign(
+      { query: 'Design a todo app', options: { maxRefinementCycles: 1 } },
+      'synthetic-nonworking-token',
+      userId,
+    );
+    expect(result.status).toBe('validated');
+    expect(mockDesignerInvoke).toHaveBeenCalledTimes(3);
+    expect(mockDesignerInvoke.mock.calls[2][0].input).toContain(
+      'The preceding repair was rejected BEFORE writing',
+    );
+    expect(mockDesignerInvoke.mock.calls[2][0].input).toContain(
+      'Adding at capacity requires an explicit removal',
+    );
+    expect(result.metadata.refinementCyclesUsed).toBe(1);
+  });
+
+  it.each([
+    'second-rejection',
+    'transport-error',
+    'already-committed',
+  ] as const)(
+    'does not retry indefinitely, retry transport failures, or retry a committed repair: %s',
+    async (failure) => {
+      service['validateDesignAgainstRequirements'] = jest
+        .fn()
+        .mockResolvedValue({ ...validation, passed: false, score: 0 });
+      let calls = 0;
+      mockDesignerInvoke.mockImplementation(() => {
+        calls++;
+        if (calls === 1 || failure === 'already-committed') {
+          toolRuntime.onMutation?.({
+            ...draft,
+            operation: calls === 1 ? 'create' : 'update',
+          });
+        }
+        if (calls > 1) {
+          if (failure === 'transport-error')
+            return Promise.reject(Error('Synthetic transport failure'));
+          return Promise.reject(
+            new GenerationRepairError([
+              {
+                code: 'component_limit',
+                message: 'Repair exceeds the component limit',
+              },
+            ]),
+          );
+        }
+        return Promise.resolve({ output: 'Saved', intermediateSteps: [] });
+      });
+      await expect(
+        service.generateDesign(
+          { query: 'Design a todo app', options: { maxRefinementCycles: 1 } },
+          'synthetic-nonworking-token',
+          userId,
+        ),
+      ).rejects.toBeInstanceOf(GenerationError);
+      expect(mockDesignerInvoke).toHaveBeenCalledTimes(
+        failure === 'second-rejection' ? 3 : 2,
+      );
+    },
+  );
 
   it('uses local public evidence across generation providers without making references into requirements', async () => {
     const evidence = {

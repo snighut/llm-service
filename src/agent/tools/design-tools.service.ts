@@ -2189,6 +2189,7 @@ export class DesignToolsService {
         let committedGraph:
           | ReturnType<typeof applyGenerationRepair>
           | undefined;
+        let committedReply: Record<string, unknown> | undefined;
         return [
           new DynamicStructuredTool({
             name: mutation.name,
@@ -2205,6 +2206,8 @@ export class DesignToolsService {
               ) {
                 throw new Error('Repair target does not match the owned draft');
               }
+              if (committedReply)
+                return JSON.stringify({ ...committedReply, reused: true });
               const saved = await this.fetchDesignById(
                 authToken,
                 input.designId,
@@ -2236,10 +2239,11 @@ export class DesignToolsService {
                 throw new Error(
                   'Repair replay lacks a confirmed architecture snapshot',
                 );
-              return JSON.stringify({
+              committedReply = {
                 ...outcome,
                 appliedGraph: committedGraph,
-              });
+              };
+              return JSON.stringify(committedReply);
             },
           }),
         ];
