@@ -240,6 +240,76 @@ describe('design generation orchestration', () => {
     },
   );
 
+  it.each([
+    'unknown-endpoint',
+    'unrelated-authority',
+    'orphan',
+    'invalid-correction',
+  ])(
+    'uses one constrained flow-only correction, preserves the blueprint and rejects unresolved plans: %s',
+    async (failure) => {
+      const plan = {
+        ...blueprint,
+        name: 'Owned todo plan',
+        components: ['User', 'Todo API', 'Todo Database'].map(
+          (name, index) => ({
+            name,
+            type:
+              index === 0
+                ? 'web-app'
+                : index === 1
+                  ? 'microservice'
+                  : 'database',
+            context: {
+              purpose: 'Manage owner-scoped todos',
+              mechanisms: ['Check ownerId and revision on writes'],
+              limitations: 'Single-store transactions',
+              alternatives: 'Explicit collaborative merging',
+              scalingPlan: 'Measure load before scaling',
+            },
+          }),
+        ),
+      };
+      const invalid = structuredClone(plan);
+      if (failure === 'orphan') invalid.criticalFlows[0].steps.shift();
+      else if (failure === 'unrelated-authority')
+        invalid.criticalFlows[0].authority = 'Undeclared Authority';
+      else invalid.criticalFlows[0].steps[0].to = 'Undeclared Endpoint';
+      const corrected = {
+        criticalFlows: (failure === 'invalid-correction'
+          ? invalid
+          : plan
+        ).criticalFlows.map(({ name, authority, steps }) => ({
+          name,
+          authority,
+          steps,
+        })),
+      };
+      mockModelInvoke
+        .mockReset()
+        .mockResolvedValueOnce({ content: JSON.stringify(invalid) })
+        .mockResolvedValueOnce({ content: JSON.stringify(corrected) });
+      const result = service['generateBlueprint'](
+        'Design owner-scoped todos',
+        '',
+        service['buildContextDossier']('Design owner-scoped todos', ''),
+        {},
+        { maxComponents: 14 },
+      );
+      if (failure === 'invalid-correction')
+        await expect(result).rejects.toThrow('invalid structured output');
+      else await expect(result).resolves.toEqual(plan);
+      expect(mockModelInvoke).toHaveBeenCalledTimes(2);
+      const correctionPrompt = mockModelInvoke.mock.calls[1][0];
+      expect(correctionPrompt).toContain(
+        'Return each original flow exactly once',
+      );
+      expect(correctionPrompt).toContain('"previousFlows"');
+      expect(correctionPrompt).not.toContain('"previousResponse"');
+      expect(tools.getAllTools).not.toHaveBeenCalled();
+    },
+  );
+
   it('uses local public evidence across generation providers without making references into requirements', async () => {
     const evidence = {
       corpusVersion: 'synthetic-version',
