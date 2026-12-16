@@ -8,7 +8,6 @@ const planIssueTagSchema = z.object({
     'unrelated_authority',
     'connection_limit',
     'orphan_component',
-    'duplicate_flow_name',
   ]),
 });
 
@@ -43,69 +42,86 @@ export function compiledFlowRepair(input: unknown, maxComponents: number) {
   const parsed = compiledBlueprintShape(maxComponents).safeParse(input);
   if (!parsed.success) return undefined;
   const names = parsed.data.components.map(({ name }) => name);
-  const flowNames = parsed.data.criticalFlows.map(({ name }) => name);
   const [firstName, ...otherNames] = names;
-  const [firstFlowName, ...otherFlowNames] = flowNames;
-  if (firstName === undefined || firstFlowName === undefined) return undefined;
-  if (
-    new Set(names).size !== names.length ||
-    new Set(flowNames).size !== flowNames.length
-  )
+  if (firstName === undefined || new Set(names).size !== names.length)
     return undefined;
   const endpoint = z.enum([firstName, ...otherNames]);
   const flow = blueprintSchema.shape.criticalFlows.element;
-  const schema = z
-    .object({
-      criticalFlows: z
-        .array(
-          flow
-            .pick({ name: true, authority: true, steps: true })
-            .extend({
-              name: z.enum([firstFlowName, ...otherFlowNames]),
-              authority: endpoint,
-              steps: z
-                .array(
-                  flow.shape.steps.element.extend({
-                    from: endpoint,
-                    to: endpoint,
-                  }),
-                )
-                .min(1)
-                .max(8),
-            })
-            .strict(),
-        )
-        .length(flowNames.length),
-    })
-    .strict()
-    .superRefine((repair, ctx) => {
-      const seen = new Set<string>();
-      repair.criticalFlows.forEach(({ name }, index) => {
-        if (seen.has(name)) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['criticalFlows', index, 'name'],
-            message: 'Each original flow must be corrected exactly once.',
-            params: { rule: 'duplicate_flow_name' },
-          });
-        }
-        seen.add(name);
-      });
+  const reference = z.object({ from: endpoint, to: endpoint }).strict();
+  const localReference = z.object({ component: endpoint }).strict();
+  const flowCorrection = (original: z.infer<typeof flow>) => {
+    const stepShape: Record<string, typeof reference | typeof localReference> =
+      {};
+    original.steps.forEach((step, index) => {
+      stepShape[`step${index}`] =
+        step.from === step.to ? localReference : reference;
     });
+    return z
+      .object({
+        authority: endpoint,
+        steps: z.object(stepShape).strict(),
+        extraSteps: z
+          .array(
+            flow.shape.steps.element
+              .extend({
+                from: endpoint,
+                to: endpoint,
+                insertBefore: z
+                  .number()
+                  .int()
+                  .min(0)
+                  .max(original.steps.length),
+              })
+              .strict(),
+          )
+          .max(8 - original.steps.length),
+      })
+      .strict();
+  };
+  const flowShape: Record<string, ReturnType<typeof flowCorrection>> = {};
+  const participating = new Set<string>();
+  parsed.data.criticalFlows.forEach((original, index) => {
+    flowShape[`flow${index}`] = flowCorrection(original);
+    for (const step of original.steps) {
+      if (step.from !== step.to) {
+        participating.add(step.from);
+        participating.add(step.to);
+      }
+    }
+  });
+  const schema = z.object({ flows: z.object(flowShape).strict() }).strict();
   return {
     plan: parsed.data,
     schema,
+    missingComponents: parsed.data.components.flatMap(
+      ({ name, type, context }, index) =>
+        participating.has(name)
+          ? []
+          : [{ index, name, type, purpose: context.purpose }],
+    ),
     apply(input: unknown) {
       const correction = schema.parse(input);
-      const edits = new Map(
-        correction.criticalFlows.map((item) => [item.name, item]),
-      );
       return {
         ...parsed.data,
-        criticalFlows: parsed.data.criticalFlows.map((original) => {
-          const edit = edits.get(original.name);
+        criticalFlows: parsed.data.criticalFlows.map((original, flowIndex) => {
+          const edit = correction.flows[`flow${flowIndex}`];
           if (!edit) throw new Error('Incomplete canonical flow correction');
-          return { ...original, authority: edit.authority, steps: edit.steps };
+          const additions = (position: number) =>
+            edit.extraSteps
+              .filter(({ insertBefore }) => insertBefore === position)
+              .map(({ from, to, action }) => ({ from, to, action }));
+          const steps = original.steps.flatMap((step, index) => {
+            const corrected = edit.steps[`step${index}`];
+            if (!corrected)
+              throw new Error('Incomplete canonical step correction');
+            const endpoints =
+              'component' in corrected
+                ? { from: corrected.component, to: corrected.component }
+                : corrected;
+            return [...additions(index), { ...step, ...endpoints }];
+          });
+          steps.push(...additions(original.steps.length));
+          return { ...original, authority: edit.authority, steps };
         }),
       };
     },

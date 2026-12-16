@@ -79,6 +79,43 @@ const compiledPlanFixture = {
   ],
 };
 
+function referenceCorrection(plan: {
+  criticalFlows: typeof compiledPlanFixture.criticalFlows;
+}) {
+  const flows: Record<
+    string,
+    {
+      authority: string;
+      steps: Record<
+        string,
+        { from: string; to: string } | { component: string }
+      >;
+      extraSteps: Array<{
+        from: string;
+        to: string;
+        action: string;
+        insertBefore: number;
+      }>;
+    }
+  > = {};
+  plan.criticalFlows.forEach((flow, index) => {
+    const steps: Record<
+      string,
+      { from: string; to: string } | { component: string }
+    > = {};
+    flow.steps.forEach(({ from, to }, stepIndex) => {
+      steps[`step${stepIndex}`] =
+        from === to ? { component: from } : { from, to };
+    });
+    flows[`flow${index}`] = {
+      authority: flow.authority,
+      steps,
+      extraSteps: [],
+    };
+  });
+  return { flows };
+}
+
 describe('faithful architecture plan compilation', () => {
   it('preserves every interaction, local operation and authority-bound guarantee without a second model pass', () => {
     const graph = compileBlueprint(compiledPlanFixture, 14);
@@ -145,18 +182,28 @@ describe('faithful architecture plan compilation', () => {
 
   it('constrains flow correction to the retained canonical inventory and rejects undeclared endpoints or component changes', () => {
     const plan = structuredClone(compiledPlanFixture);
-    plan.criticalFlows[0].steps[0].to = 'Missing';
+    plan.criticalFlows[0].steps[1].to = 'Missing';
     const repair = compiledFlowRepair(plan, 14);
-    const corrected = {
-      criticalFlows: compiledPlanFixture.criticalFlows.map(
-        ({ name, authority, steps }) => ({ name, authority, steps }),
-      ),
-    };
+    const corrected = referenceCorrection(compiledPlanFixture);
     expect(repair?.plan).toEqual(plan);
     const invalid = structuredClone(corrected);
-    invalid.criticalFlows[0].steps[0].to = 'Missing';
+    invalid.flows.flow0.steps.step1 = { from: 'Client', to: 'Missing' };
     expect(repair?.schema.safeParse(invalid).success).toBe(false);
     expect(repair?.apply(corrected)).toEqual(compiledPlanFixture);
+    expect(
+      repair?.schema.safeParse({
+        flows: {
+          ...corrected.flows,
+          flow0: {
+            ...corrected.flows.flow0,
+            steps: {
+              ...corrected.flows.flow0.steps,
+              step0: { from: 'Client', to: 'Notes API' },
+            },
+          },
+        },
+      }).success,
+    ).toBe(false);
     expect(
       repair?.schema.safeParse({
         ...corrected,
@@ -165,16 +212,71 @@ describe('faithful architecture plan compilation', () => {
     ).toBe(false);
     expect(
       repair?.schema.safeParse({
-        criticalFlows: [corrected.criticalFlows[0], corrected.criticalFlows[0]],
+        flows: { flow0: corrected.flows.flow0 },
       }).success,
     ).toBe(false);
     expect(
       repair?.schema.safeParse({
-        criticalFlows: [corrected.criticalFlows[0]],
+        flows: {
+          ...corrected.flows,
+          flow0: { ...corrected.flows.flow0, steps: {} },
+        },
       }).success,
     ).toBe(false);
     plan.components[1].name = plan.components[0].name;
     expect(compiledFlowRepair(plan, 14)).toBeUndefined();
+  });
+
+  it('adds a justified missing component interaction without erasing original operations or contracts', () => {
+    const plan = {
+      ...structuredClone(compiledPlanFixture),
+      components: [
+        ...compiledPlanFixture.components,
+        {
+          ...compiledPlanFixture.components[0],
+          name: 'Revision Metrics',
+          type: 'monitor' as const,
+          context: {
+            ...compiledPlanFixture.components[0].context,
+            purpose: 'Observe stale revision conflicts',
+          },
+        },
+      ],
+    };
+    const repair = compiledFlowRepair(plan, 14);
+    expect(repair?.missingComponents).toEqual([
+      {
+        index: 3,
+        name: 'Revision Metrics',
+        type: 'monitor',
+        purpose: 'Observe stale revision conflicts',
+      },
+    ]);
+    const corrected = referenceCorrection(plan);
+    const extra = {
+      from: 'Notes API',
+      to: 'Revision Metrics',
+      action: 'Record stale-save conflict counters',
+      insertBefore: 3,
+    };
+    corrected.flows.flow0.extraSteps.push(extra);
+    const complete = repair?.apply(corrected);
+    expect(complete?.components).toEqual(plan.components);
+    expect(complete?.criticalFlows[0].steps.slice(0, 3)).toEqual(
+      plan.criticalFlows[0].steps,
+    );
+    expect(complete?.criticalFlows[0]).toMatchObject({
+      invariant: plan.criticalFlows[0].invariant,
+      enforcement: plan.criticalFlows[0].enforcement,
+      recovery: plan.criticalFlows[0].recovery,
+    });
+    expect(compileBlueprint(complete, 14).connections).toContainEqual({
+      from: extra.from,
+      to: extra.to,
+      label: extra.action,
+    });
+    corrected.flows.flow0.extraSteps = Array.from({ length: 6 }, () => extra);
+    expect(repair?.schema.safeParse(corrected).success).toBe(false);
   });
 
   it('shares an interaction across flows without duplicating its saved edge or losing either contract', () => {
