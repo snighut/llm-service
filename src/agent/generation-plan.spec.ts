@@ -1,4 +1,9 @@
-import { compileBlueprint, compiledBlueprintSchema } from './generation-plan';
+import {
+  compileBlueprint,
+  compiledBlueprintSchema,
+  compiledFlowRepair,
+  generationPlanIssueRule,
+} from './generation-plan';
 
 const compiledPlanFixture = {
   name: 'Revision-safe notes',
@@ -126,13 +131,51 @@ describe('faithful architecture plan compilation', () => {
         plan.criticalFlows[0].authority = 'Missing';
       if (failure === 'orphan')
         plan.components.push({ ...plan.components[0], name: 'Unused Worker' });
-      expect(
-        compiledBlueprintSchema(
-          failure === 'component-limit' ? 2 : 14,
-        ).safeParse(plan).success,
-      ).toBe(false);
+      const result = compiledBlueprintSchema(
+        failure === 'component-limit' ? 2 : 14,
+      ).safeParse(plan);
+      expect(result.success).toBe(false);
+      if (!result.success && failure === 'unknown-endpoint') {
+        expect(result.error.issues.map(generationPlanIssueRule)).toContain(
+          'unknown_endpoint',
+        );
+      }
     },
   );
+
+  it('constrains flow correction to the retained canonical inventory and rejects undeclared endpoints or component changes', () => {
+    const plan = structuredClone(compiledPlanFixture);
+    plan.criticalFlows[0].steps[0].to = 'Missing';
+    const repair = compiledFlowRepair(plan, 14);
+    const corrected = {
+      criticalFlows: compiledPlanFixture.criticalFlows.map(
+        ({ name, authority, steps }) => ({ name, authority, steps }),
+      ),
+    };
+    expect(repair?.plan).toEqual(plan);
+    const invalid = structuredClone(corrected);
+    invalid.criticalFlows[0].steps[0].to = 'Missing';
+    expect(repair?.schema.safeParse(invalid).success).toBe(false);
+    expect(repair?.apply(corrected)).toEqual(compiledPlanFixture);
+    expect(
+      repair?.schema.safeParse({
+        ...corrected,
+        components: [],
+      }).success,
+    ).toBe(false);
+    expect(
+      repair?.schema.safeParse({
+        criticalFlows: [corrected.criticalFlows[0], corrected.criticalFlows[0]],
+      }).success,
+    ).toBe(false);
+    expect(
+      repair?.schema.safeParse({
+        criticalFlows: [corrected.criticalFlows[0]],
+      }).success,
+    ).toBe(false);
+    plan.components[1].name = plan.components[0].name;
+    expect(compiledFlowRepair(plan, 14)).toBeUndefined();
+  });
 
   it('shares an interaction across flows without duplicating its saved edge or losing either contract', () => {
     const plan = structuredClone(compiledPlanFixture);

@@ -281,6 +281,7 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
   };
   const invalidBlueprint = { ...blueprint, actors: [], criticalFlows: [] };
   const requests = [];
+  const responses = [invalidBlueprint, blueprint];
   const server = createServer(async (req, res) => {
     let data = '';
     for await (const chunk of req) data += chunk;
@@ -292,7 +293,7 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
       model: 'synthetic-qwen',
       choices: [{
         index: 0,
-        message: { role: 'assistant', content: JSON.stringify(requests.length === 1 ? invalidBlueprint : blueprint) },
+        message: { role: 'assistant', content: JSON.stringify(responses[requests.length - 1]) },
         finish_reason: 'stop',
       }],
     }));
@@ -323,6 +324,8 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
     },
   });
   const service = new AgentService(tools, {}, new AgentTraceService());
+  const warnings = [];
+  service.logger.warn = message => { warnings.push(message); };
   const result = await service.generateBlueprint(
     'Create a synthetic architecture blueprint as JSON.', '',
     { explicitQuestions: [], domainSignals: [], mustHaveCapabilities: [], riskHotspots: [], ragInsights: [], expectations: [] },
@@ -346,11 +349,34 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
     issues: [
       { code: 'too_small', path: ['actors'] },
       { code: 'too_small', path: ['criticalFlows'] },
-      { code: 'custom', path: ['components', 0, 'name'], message: 'Each component must participate in an interaction; keep local algorithms inside their owning component.' },
-      { code: 'custom', path: ['components', 1, 'name'], message: 'Each component must participate in an interaction; keep local algorithms inside their owning component.' },
+      { code: 'custom', path: ['components', 0, 'name'], message: 'Each component must participate in an interaction; keep local algorithms inside their owning component.', rule: 'orphan_component' },
+      { code: 'custom', path: ['components', 1, 'name'], message: 'Each component must participate in an interaction; keep local algorithms inside their owning component.', rule: 'orphan_component' },
     ],
   })));
-  const graph = compileBlueprint(result, 14);
+  const invalidReference = structuredClone(blueprint);
+  invalidReference.criticalFlows[0].steps[0].to = 'Undeclared Store';
+  responses.push(invalidReference, {
+    criticalFlows: blueprint.criticalFlows.map(({ name, authority, steps }) => ({ name, authority, steps })),
+  });
+  const corrected = await service.generateBlueprint(
+    'Create a synthetic architecture blueprint as JSON.', '',
+    { explicitQuestions: [], domainSignals: [], mustHaveCapabilities: [], riskHotspots: [], ragInsights: [], expectations: [] },
+    {}, { maxComponents: 14 },
+  );
+  assert.deepEqual(corrected, blueprint);
+  assert.equal(requests.length, 4);
+  assert.equal(writes, 0);
+  const flowSchema = requests[3].response_format.json_schema.schema;
+  assert.deepEqual(flowSchema.required, ['criticalFlows']);
+  assert.equal(flowSchema.properties.criticalFlows.minItems, blueprint.criticalFlows.length);
+  assert.deepEqual(flowSchema.properties.criticalFlows.items.properties.authority.enum, ['Record API', 'Record Store']);
+  assert.equal(flowSchema.properties.criticalFlows.items.properties.steps.items.properties.to.$ref,
+    '#/properties/criticalFlows/items/properties/authority');
+  assert.ok(requests[3].messages.at(-1).content.includes('Return each original flow exactly once'));
+  assert.ok(warnings.some(message => message.includes('"rule":"unknown_endpoint"')));
+  assert.ok(warnings.every(message => !message.includes('Undeclared Store')));
+  assert.ok(warnings.every(message => !message.includes('Only the owner can change a record')));
+  const graph = compileBlueprint(corrected, 14);
   const runtime = {
     runId: 'synthetic-compiled-run', userId: 'synthetic-user',
     onMutation() { mutations++; },
@@ -358,7 +384,7 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
   await service.persistCompiledGraph('synthetic-nonworking-token', graph, runtime);
   assert.equal(writes, 1);
   assert.equal(mutations, 1);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 4);
   assert.equal(saved.items.find(item => item.name === 'Record Store').context.flowContracts[0].enforcement,
     blueprint.criticalFlows[0].enforcement);
   rejectWrite = true;
@@ -368,7 +394,7 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
   );
   assert.equal(writes, 2);
   assert.equal(mutations, 1);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 4);
   const cancelled = new AbortController();
   cancelled.abort();
   await assert.rejects(service.persistCompiledGraph(
