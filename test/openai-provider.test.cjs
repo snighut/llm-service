@@ -356,7 +356,13 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
   const invalidReference = structuredClone(blueprint);
   invalidReference.criticalFlows[0].steps[0].to = 'Undeclared Store';
   responses.push(invalidReference, {
-    criticalFlows: blueprint.criticalFlows.map(({ name, authority, steps }) => ({ name, authority, steps })),
+    flows: {
+      flow0: {
+        authority: blueprint.criticalFlows[0].authority,
+        steps: { step0: { from: 'Record API', to: 'Record Store' } },
+        extraSteps: [],
+      },
+    },
   });
   const corrected = await service.generateBlueprint(
     'Create a synthetic architecture blueprint as JSON.', '',
@@ -367,11 +373,14 @@ test('Qwen planner sends a constrained schema and repairs the actual invalid fie
   assert.equal(requests.length, 4);
   assert.equal(writes, 0);
   const flowSchema = requests[3].response_format.json_schema.schema;
-  assert.deepEqual(flowSchema.required, ['criticalFlows']);
-  assert.equal(flowSchema.properties.criticalFlows.minItems, blueprint.criticalFlows.length);
-  assert.deepEqual(flowSchema.properties.criticalFlows.items.properties.authority.enum, ['Record API', 'Record Store']);
-  assert.equal(flowSchema.properties.criticalFlows.items.properties.steps.items.properties.to.$ref,
-    '#/properties/criticalFlows/items/properties/authority');
+  assert.deepEqual(flowSchema.required, ['flows']);
+  assert.deepEqual(flowSchema.properties.flows.required, ['flow0']);
+  const correctedFlowSchema = flowSchema.properties.flows.properties.flow0;
+  assert.deepEqual(correctedFlowSchema.required, ['authority', 'steps', 'extraSteps']);
+  assert.deepEqual(correctedFlowSchema.properties.steps.required, ['step0']);
+  assert.deepEqual(correctedFlowSchema.properties.authority.enum, ['Record API', 'Record Store']);
+  assert.equal(correctedFlowSchema.properties.steps.properties.step0.properties.to.$ref,
+    '#/properties/flows/properties/flow0/properties/authority');
   assert.ok(requests[3].messages.at(-1).content.includes('Return each original flow exactly once'));
   assert.ok(warnings.some(message => message.includes('"rule":"unknown_endpoint"')));
   assert.ok(warnings.every(message => !message.includes('Undeclared Store')));

@@ -275,15 +275,32 @@ describe('design generation orchestration', () => {
       else if (failure === 'unrelated-authority')
         invalid.criticalFlows[0].authority = 'Undeclared Authority';
       else invalid.criticalFlows[0].steps[0].to = 'Undeclared Endpoint';
-      const corrected = {
-        criticalFlows: (failure === 'invalid-correction'
+      const correctedFlow = (
+        failure === 'invalid-correction' || failure === 'orphan'
           ? invalid
           : plan
-        ).criticalFlows.map(({ name, authority, steps }) => ({
-          name,
-          authority,
-          steps,
-        })),
+      ).criticalFlows[0];
+      const corrected = {
+        flows: {
+          flow0: {
+            authority: correctedFlow.authority,
+            steps: Object.fromEntries(
+              correctedFlow.steps.map(
+                (
+                  { from, to },
+                  index,
+                ): [string, { from: string; to: string }] => [
+                  `step${index}`,
+                  { from, to },
+                ],
+              ),
+            ),
+            extraSteps:
+              failure === 'orphan'
+                ? [{ ...plan.criticalFlows[0].steps[0], insertBefore: 0 }]
+                : [],
+          },
+        },
       };
       mockModelInvoke
         .mockReset()

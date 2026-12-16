@@ -2978,7 +2978,7 @@ Rules:
             }
           : {};
       const repairInstruction = flowRepair
-        ? 'Repair ONLY the authority and steps of each original critical flow against the unchanged components and requirements. Use only listed canonical names for authority/from/to; every authority must participate and every required component must have a meaningful interaction. Do not invent connections merely to satisfy coverage. Return only {"criticalFlows":[{"name":string,"authority":string,"steps":[{"from":string,"to":string,"action":string}]}]}. Return each original flow exactly once. Components, invariants, enforcement, recovery and other blueprint sections are retained unchanged; do not return them.'
+        ? 'Correct canonical references and complete missing component paths against the unchanged requirements. Use only listed component names for authority/from/to. Every authority must participate and every listed missing component must have a meaningful cross-component interaction, not just a self-operation. Do not invent connections merely to satisfy coverage. Return only {"flows":{"flow0":{"authority":string,"steps":{"step0":{"from":string,"to":string}},"extraSteps":[{"insertBefore":0,"from":string,"to":string,"action":string}]}}}, with all flow/step keys from the payload. For an original local step, return only {"component":string} as its schema requires; it remains local. Return each original flow exactly once and every original step exactly once. Original actions are retained; do not return or erase them. Insert only justified missing operations before a step index (or at the original step count to append), staying within the schema budget. Components, invariants, enforcement, recovery and other blueprint sections remain unchanged.'
         : 'Repair the previous response using the validation issues below.';
       const output = await model.invoke(
         attempt === 0
@@ -3015,19 +3015,38 @@ Rules:
         flowRepair
           ? {
               components: flowRepair.plan.components.map(
-                ({ name, type, context }) => ({
+                ({ name, type, context }, index) => ({
+                  index,
                   name,
                   type,
                   purpose: context.purpose,
                 }),
               ),
-              previousFlows: flowRepair.plan.criticalFlows,
+              previousFlows: flowRepair.plan.criticalFlows.map(
+                (flow, index) => ({
+                  ...flow,
+                  key: `flow${index}`,
+                  steps: flow.steps.map((step, stepIndex) => ({
+                    ...step,
+                    key: `step${stepIndex}`,
+                  })),
+                }),
+              ),
+              componentsNotParticipating: flowRepair.missingComponents,
               issues,
             }
           : { previousResponse: content, issues },
       );
+      const counts = issues.reduce<Record<string, number>>(
+        (result, { code, rule }) => {
+          const key = rule ?? code;
+          result[key] = (result[key] ?? 0) + 1;
+          return result;
+        },
+        {},
+      );
       this.logger.warn(
-        `Structured generation response failed schema validation; issue codes: ${[...new Set(issues.map(({ code }) => code))].join(', ')}; locations: ${JSON.stringify(
+        `Structured generation response failed schema validation; issue codes: ${[...new Set(issues.map(({ code }) => code))].join(', ')}; counts: ${JSON.stringify(counts)}; locations: ${JSON.stringify(
           issues.slice(0, 8).map(({ code, path, rule }) => ({
             code,
             path,
